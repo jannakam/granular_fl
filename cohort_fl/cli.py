@@ -24,3 +24,28 @@ def run_dir(a):
     d = os.path.join(a.results, a.design, f"{a.backend}_seed{a.seed}")
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def add_data_source(ap):
+    ap.add_argument("--synthetic", action="store_true",
+                    help="use synthetic stand-in data (numpy backend only) instead of the PTB-XL files")
+    return ap
+
+
+def load_clients(a, backend):
+    """Real PTB-XL design, or the synthetic stand-in with the same counts and partitions."""
+    if getattr(a, "synthetic", False):
+        if a.backend != "numpy":
+            raise SystemExit("--synthetic needs --backend numpy (synthetic records are features, not ECG signals)")
+        from .synthetic import load_synthetic
+        return load_synthetic(a.design, seed=0)
+    from .data import load_design
+    return load_design(a.design, backend, a.data)
+
+
+def backend_config(a, backend, rounds):
+    """A protocol Config with the backend's default hyperparameters (no DP noise)."""
+    from .protocol import Config
+    d = backend.defaults
+    return Config(design=a.design, backend=a.backend, seed=0, rounds=rounds, local_epochs=d["local_epochs"],
+                  lr=d["lr"], batch_size=d["batch_size"], noise=0.0, clip=d["clip"], monitor_every=0)
