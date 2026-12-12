@@ -81,6 +81,8 @@ def _partition(rec, design, seed):
     pat = rec[["patient_id", "cohort", "label", "split"]]
     if design == "realistic":
         return p1.realistic(pat, rng)
+    if design in p1.DEMOGRAPHIC:
+        return p1.demographic(pat, p1.DEMOGRAPHIC[design], np.random.default_rng(1042 + seed))
     designs = p1.controlled(pat, rng, p1.TARGETS, draws=600, min_inst=3, min_train=40, min_size=150)
     return designs[design][0]
 

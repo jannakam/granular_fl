@@ -59,7 +59,7 @@ def set_class_weight(backend, clients):
 
 def init_model(backend, clients, seed):
     X = clients[min(clients)]["train"]["X"]
-    return backend.init(seed, X.reshape(len(X), -1).shape[1])
+    return backend.init(seed, int(np.prod(X.shape[1:])))
 
 
 def train_fedavg(cfg, train_sets, backend, seed, w=None, rounds=None, on_round=None):

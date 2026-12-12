@@ -23,7 +23,9 @@ Cohorts: **YM** younger men (<55), **OM** older men (55+), **YF** younger women 
 
 Added on branch `claude/project-thread-oncj7b`. The original steps below are unchanged.
 `docs/simulation_model.md` maps every moving part, every message and the threat model;
-`docs/synthetic_findings.md` has first results on synthetic data.
+`docs/real_data_findings.md` has first results on the real ECGs (fast model) and
+`docs/synthetic_findings.md` on synthetic data. If physionet.org is blocked or slow,
+`python step1_download.py --mirror aws` downloads the identical files from PhysioNet's AWS copy.
 
 **Contribution is defined** as each cohort's Shapley value, where the value of a set of cohorts is
 the drop in validation loss of the federated model trained on those cohorts only, averaged over
@@ -36,10 +38,14 @@ on training order.
 | `exp_contribution.py` | seed-averaged Shapley with bootstrap intervals (pooled, cohort-balanced and AUROC utilities), 4 × 4 cross-contribution matrix, training-order spread over all 24 orders (`--sequential` also trains in stages), and the Step 4 estimates scored against the definition |
 | `exp_validate_estimator.py` | planted truth (scrambled labels, MI cases removed) and a permutation null that gives a p-value per cohort |
 | `step6_attacks.py` | Step 6: server collusion, dropout lie (pairwise vs double masking), demographic inference from a leaked update, dishonest institution inflating a cohort, poisoning institution |
-| `run_redesign.py` | all of the above over designs × cohort MI levels |
+| `exp_institution_order.py` | institution training order: sequential and staggered training over many institution orders, against parallel FedAvg, in the balanced / moderate / severe demographic scenarios |
+| `run_redesign.py` | the contribution, validation and attack scripts over designs × cohort MI levels |
 
-Two kinds of skew are kept apart: `--design` moves records between institutions (institution
-skew); `--cohort-mi natural|even|moderate|severe` changes the MI rate inside each cohort's
+**Scenarios.** `demo_balanced`, `demo_moderate` and `demo_severe` (Step 1) are the demographic
+scenarios: the same age/sex mix everywhere, somewhat different mixes, or specialised institutions
+(women only, men only, older only, ...). Rerun `python step1_partition.py` to create them; the
+earlier designs come out unchanged. Two kinds of skew are kept apart: `--design` moves records
+between institutions (institution skew); `--cohort-mi natural|even|moderate|severe` changes the MI rate inside each cohort's
 training data (`cohort_fl/scenarios.py`). Validation and test records never change.
 
 **No data at hand?** Add `--backend numpy --synthetic` to any of the new scripts. It uses

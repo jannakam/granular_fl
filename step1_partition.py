@@ -12,6 +12,9 @@ Five partition designs, all over the same records:
   controlled_mild       |  random splits of each cohort x diagnosis cell over
   controlled_moderate   |  institutions, chosen to hit a target skew (mean TVD
   controlled_severe    /   ~0.05 / 0.20 / 0.35 / 0.50)
+  demo_balanced           demographic skew: the same age/sex mix everywhere,
+  demo_moderate           somewhat different mixes, or specialised
+  demo_severe             institutions (women only, men only, older only ...)
 
 Every design keeps each cohort at >= --min-institutions institutions with
 >= --min-train training records, so no cohort is suppressed by the
@@ -48,6 +51,22 @@ REALISTIC = {
     5: ("Private clinic A",           [3.0, 1.0, 2.0, 0.5], 0.5),
     6: ("Private clinic B",           [1.5, 1.0, 3.0, 1.0], 0.5),
 }
+# Demographic designs: how the four cohorts are spread over institutions, with MI
+# cases following their cohort (no extra referral bias). Each institution's cohort
+# weights are (1 - lam) * uniform + lam * SPECIALISED[k]:
+#   demo_balanced  lam = 0     every institution has the same mix
+#   demo_moderate  lam = 0.35  every institution has all four groups, in somewhat different amounts
+#   demo_severe    lam = 1     specialised institutions: women only, men only, older only, ...
+#                                   YM   OM   YF   OF
+SPECIALISED = {
+    1: ("Women's hospital",        [0.0, 0.0, 1.0, 1.0]),
+    2: ("Men's / veterans' hospital", [1.0, 1.0, 0.0, 0.0]),
+    3: ("Geriatric centre",        [0.0, 1.0, 0.0, 1.0]),
+    4: ("Young adults' clinic",    [1.0, 0.0, 1.0, 0.0]),
+    5: ("Cardiac centre",          [0.5, 1.0, 0.0, 0.5]),
+    6: ("Community clinic",        [0.5, 0.0, 1.0, 0.0]),
+}
+DEMOGRAPHIC = {"demo_balanced": 0.0, "demo_moderate": 0.35, "demo_severe": 1.0}
 TARGETS = {"controlled_even": 0.05, "controlled_mild": 0.20,
            "controlled_moderate": 0.35, "controlled_severe": 0.50}
 
@@ -95,6 +114,17 @@ def realistic(pat, rng):
     shares = {}
     for z, y in CELLS:
         w = np.array([REALISTIC[k][1][z] * (REALISTIC[k][2] if y else 1.0) for k in range(1, N_CLIENTS + 1)])
+        shares[(z, y)] = w / w.sum()
+    return assign_by_shares(pat, shares, rng)
+
+
+def demographic(pat, lam, rng):
+    """Every cohort's records (MI and normal alike) split over institutions in
+    proportion to that institution's cohort weight."""
+    shares = {}
+    for z, y in CELLS:
+        w = np.array([(1 - lam) * 0.25 + lam * SPECIALISED[k][1][z] / max(sum(SPECIALISED[k][1]), 1e-9)
+                      for k in range(1, N_CLIENTS + 1)])
         shares[(z, y)] = w / w.sum()
     return assign_by_shares(pat, shares, rng)
 
@@ -155,6 +185,10 @@ def main():
     for name, (client, alpha) in controlled(pat, rng, TARGETS, a.draws, a.min_institutions,
                                             a.min_train, a.min_size).items():
         designs[name] = (client, alpha, {k: f"Institution {k}" for k in range(1, N_CLIENTS + 1)})
+    drng = np.random.default_rng(a.seed + 1000)        # separate stream: earlier designs are unchanged
+    for name, lam in DEMOGRAPHIC.items():
+        names = {k: (SPECIALISED[k][0] if lam >= 1 else f"Institution {k}") for k in range(1, N_CLIENTS + 1)}
+        designs[name] = (demographic(pat, lam, drng), None, names)
 
     out_root = os.path.join(a.data, "partitions")
     md = ["# Partitions", "",

@@ -1,7 +1,8 @@
 """Shared command-line options and result paths."""
 import os
 
-DESIGNS = ["realistic", "controlled_even", "controlled_mild", "controlled_moderate", "controlled_severe"]
+DESIGNS = ["realistic", "controlled_even", "controlled_mild", "controlled_moderate", "controlled_severe",
+           "demo_balanced", "demo_moderate", "demo_severe"]
 
 
 def add_common(ap):

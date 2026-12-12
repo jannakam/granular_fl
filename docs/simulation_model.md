@@ -77,6 +77,8 @@ exposes an institution's update exactly, and the record count n_k travels with i
 |---|---|---|
 | Institutions | K = 6 | `step1_partition.py` |
 | Institution skew | mean joint TVD 0.05 / 0.20 / 0.35 / 0.50, or the realistic hospital mix | `step1_partition.py` |
+| Demographic scenarios | balanced / moderate / severe (specialised institutions such as a women's hospital) | `step1_partition.py` (`demo_*`) |
+| Institution order | parallel FedAvg (order-free), sequential, staggered joining | `cohort_fl/ordering.py` |
 | Cohort MI skew | target MI rate per cohort in training data (natural, even, moderate, severe) | `cohort_fl/scenarios.py` |
 | Model | 1-D ResNet CNN, ~310k parameters (torch); logistic on median beats (numpy) | `cohort_fl/model.py`, `backends.py` |
 | Training | FedAvg, R = 30 rounds, 1 local epoch, weighted BCE (MI weight = #normal / #MI) | `protocol.py` |
@@ -98,6 +100,10 @@ cohort would get if every record were equally useful.
 orders in which the cohorts could be added, so it cannot depend on order. A single-order
 attribution can: `exp_contribution.py` reports the spread over the 24 orders and over
 sequential training, next to Shapley's spread over seeds.
+
+Two different orders matter. *Institution order* only matters when training is not fully
+parallel (sequential or staggered), and `exp_institution_order.py` measures it per scenario.
+*Group order* matters whenever contribution is credited one group at a time, and Shapley removes it.
 
 **Validation** (`exp_validate_estimator.py`):
 
@@ -126,7 +132,8 @@ contribution should move with it.
 
 | Purpose | Script | Output |
 |---|---|---|
-| Contribution definition, cross-contribution, training order, estimators | `exp_contribution.py` | `results/contribution/…/contribution.md` |
+| Contribution definition, cross-contribution, group order, estimators | `exp_contribution.py` | `results/contribution/…/contribution.md` |
+| Institution order per scenario | `exp_institution_order.py` | `results/institution_order/…/institution_order.md` |
 | Estimator validation | `exp_validate_estimator.py` | `results/validation/…/validation_suite.md` |
 | Attacks | `step6_attacks.py` | `results/attacks/…/attacks.md` |
 | Synthetic stand-in data (numpy backend only) | `--synthetic` on any of the three | same folders, suffix `-synthetic` |
