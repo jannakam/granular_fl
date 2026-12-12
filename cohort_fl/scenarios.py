@@ -27,6 +27,9 @@ COHORT_MI_LEVELS = {
     "even":     [0.25, 0.25, 0.25, 0.25],    # no MI skew between cohorts
     "moderate": [0.25, 0.40, 0.10, 0.20],    # women and younger patients have fewer MI cases
     "severe":   [0.25, 0.50, 0.03, 0.08],    # women's MI cases nearly absent from training
+    "matched":  "matched",                   # size control: every cohort cut to the same number of MI
+                                             #   and of normal records (the smallest cohort's), so only
+                                             #   who the patients are differs between cohorts
 }
 
 
@@ -45,6 +48,8 @@ def cohort_mi_skew(clients, level, seed=0):
     out = _copy(clients)
     if rates is None:
         return out
+    if rates == "matched":
+        return match_counts(out, seed)
     rng = np.random.default_rng([seed, 31337])
     for z, r in enumerate(rates):
         n_mi = sum(int(np.sum((c["train"]["cohort"] == z) & (c["train"]["y"] == 1))) for c in out.values())
@@ -60,6 +65,27 @@ def cohort_mi_skew(clients, level, seed=0):
             m = (tr["cohort"] == z) & (tr["y"] == drop_label)
             drop = m & (rng.random(len(m)) > keep_frac)
             c["train"] = _keep(tr, ~drop)
+    return out
+
+
+def match_counts(clients, seed=0):
+    """Size control: subsample each cohort's training records, at random across
+    institutions, to the same number of MI records and the same number of normal
+    records as the smallest cohort has. Validation and test are untouched."""
+    out = _copy(clients)
+    target = train_table(out).min(0).astype(int)        # (normal, MI)
+    rng = np.random.default_rng([seed, 2718])
+    ids = sorted(out)
+    keep = {k: np.ones(len(out[k]["train"]["y"]), bool) for k in ids}
+    for z in range(N_COHORTS):
+        for y in (0, 1):
+            where = [(k, i) for k in ids
+                     for i in np.where((out[k]["train"]["cohort"] == z) & (out[k]["train"]["y"] == y))[0]]
+            for j in rng.permutation(len(where))[target[y]:]:     # drop all but target[y] of them
+                k, i = where[j]
+                keep[k][i] = False
+    for k in ids:
+        out[k]["train"] = _keep(out[k]["train"], keep[k])
     return out
 
 

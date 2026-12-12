@@ -31,6 +31,13 @@ ESTIMATORS compared against the definition
                        norm before summing, so every round counts equally.
     single_order       marginal gain of each cohort in one fixed order
                        (what you get if you add groups one at a time).
+
+ALTERNATIVE VALUE (compared with Shapley, same retrained models)
+    leave_one_out      v(all) - v(all without c): what is lost when only c is
+                       removed. Needs 5 models instead of 16, but credits only
+                       what no other cohort can replace, so cohorts that teach
+                       overlapping things are all under-credited (and the
+                       values do not add up to v(all)).
 """
 from dataclasses import replace
 from itertools import combinations, permutations
@@ -86,9 +93,13 @@ def evaluate(backend, w, val):
     return out
 
 
-def coalition_table(cfg, clients, backend, seeds, log=print):
-    """{S: {utility: array over seeds of v(S)}}, v relative to the untrained model."""
+def coalition_table(cfg, clients, backend, seeds, log=print, perf=None):
+    """{S: {utility: array over seeds of v(S)}}, v relative to the untrained model.
+    perf: optional dict, filled with {S: [per-seed per-cohort test metrics]} for the
+    full model and the four leave-one-cohort-out models (len(S) >= 3)."""
+    from .protocol import oracle_eval
     val = pooled(clients, "val")
+    test = pooled(clients, "test")
     raw = {S: [] for S in COALITIONS}
     for s in seeds:
         w0 = init_model(backend, clients, s)
@@ -98,7 +109,10 @@ def coalition_table(cfg, clients, backend, seeds, log=print):
                 ev = base
             else:
                 ts = {k: restrict(clients[k]["train"], S) for k in clients}
-                ev = evaluate(backend, train_fedavg(cfg, ts, backend, s), val)
+                w = train_fedavg(cfg, ts, backend, s)
+                ev = evaluate(backend, w, val)
+                if perf is not None and len(S) >= N_COHORTS - 1:
+                    perf.setdefault(S, []).append(oracle_eval(backend, w, test))
             raw[S].append({u: (ev[u] - base[u]) if u == "auroc" else (base[u] - ev[u]) for u in UTILITIES})
         log(f"  coalitions trained for seed {s}")
     return {S: {u: np.array([r[u] for r in rows]) for u in UTILITIES} for S, rows in raw.items()}
@@ -115,6 +129,22 @@ def shapley(v):
             Sc = tuple(sorted(S + (c,)))
             phi[c] += factorial(len(S)) * factorial(n - len(S) - 1) / factorial(n) * (v[Sc] - v[S])
     return phi
+
+
+def leave_one_out(v):
+    """v: {coalition tuple: value}. phi_c = v(all) - v(all without c)."""
+    return np.array([v[ALL] - v[tuple(z for z in ALL if z != c)] for c in range(N_COHORTS)])
+
+
+def loo_summary(table, utility="loss"):
+    """Leave-one-out values on the seed-averaged v, plus per seed."""
+    n_seeds = len(next(iter(table.values()))[utility])
+    mean_v = {S: float(table[S][utility].mean()) for S in table}
+    phi = leave_one_out(mean_v)
+    per_seed = np.array([leave_one_out({S: float(table[S][utility][i]) for S in table}) for i in range(n_seeds)])
+    return {"phi": phi, "share": share(phi), "phi_per_seed": per_seed,
+            "share_per_seed": np.array([share(p) for p in per_seed]),
+            "sum_over_v_all": float(phi.sum() / mean_v[ALL]) if mean_v[ALL] != 0 else float("nan")}
 
 
 def order_marginals(v, order):

@@ -105,6 +105,20 @@ Two different orders matter. *Institution order* only matters when training is n
 parallel (sequential or staggered), and `exp_institution_order.py` measures it per scenario.
 *Group order* matters whenever contribution is credited one group at a time, and Shapley removes it.
 
+**Leave-one-out** (same 16 models): φ_c = v(all) − v(all without c). It needs only 5 of the
+16 models, but credits only what no other cohort can replace, so overlapping cohorts are all
+under-credited and the values do not add up to v(all). `exp_contribution.py` reports it next to
+Shapley; `summarize_loo.py` recomputes both from the `coalitions.csv` of runs that predate it.
+
+**Size control** (`--cohort-mi matched`): every cohort's training records cut, at random across
+institutions, to the smallest cohort's MI and normal counts (YF's). A cohort whose share stays low
+here is low because of who its patients are, not how many MI cases it has.
+
+**Per-cohort performance**: `exp_contribution.py` also stores test AUROC, sensitivity and
+specificity per cohort for the full model and for each model trained without one cohort, and
+`report_walkthrough.py` follows one cohort (default YF) through data → model → contribution →
+size control → privacy.
+
 **Validation** (`exp_validate_estimator.py`):
 
 | Check | Known answer |
@@ -127,6 +141,10 @@ contribution should move with it.
 | A3 | Server with a leaked update | — (consequence of A1 / A2) | infers the institution's MI rate closely and its cohort mix when skewed; record count is sent in clear | DP on updates; hide n_k (fixed-size weighting) |
 | A4 | Dishonest institution | honest institutions | inflates one cohort's contribution share; a lie inside the clip bound is undetectable | verify against retraining Shapley; zero-knowledge proofs of correct computation; robust aggregation of the scalars |
 | A5 | Poisoning institution | honest data | the cohort whose labels were flipped loses contribution and accuracy: the demographic group is blamed for one institution's behaviour | report per institution × cohort under DP; anomaly checks on updates |
+| A6 | Anyone holding the released global model | — (no collusion needed) | loss-threshold membership inference: was this patient's ECG in training? Scored per cohort, since small cohorts (YF with MI) are memorised more | DP on updates (A7); record-level DP-SGD; fewer rounds |
+| A7 | (mitigation, not an attack) | — | clip every update to norm C and add distributed Gaussian noise z·C to the sum (institution-level DP-FedAvg), equal weights so n_k is not sent; re-runs A3 on the noisy leaked update and A6 on the final model, and reports the AUROC cost per cohort | — |
+
+`python step6_attacks.py --only A6 A7 ...` runs just these two (output folder suffix `_A6A7`).
 
 ## 7. Files
 

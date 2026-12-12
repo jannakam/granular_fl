@@ -24,12 +24,21 @@ Threat model (who is the bad actor):
   A5 Data poisoning by one institution (label flipping in one cohort). The
      harm is credited to the demographic cohort, not to the institution that
      caused it.
+  A6 Membership inference on the GLOBAL model (no collusion, no leaked
+     update): anyone holding the released model scores a patient's ECG by its
+     loss and guesses "was in training" when the loss is low (Yeom et al. 2018).
+     Scored per cohort, since small cohorts are memorised more.
+  A7 Mitigation: clip every institution's update and add institution-level DP
+     noise to the updates (DP-FedAvg, McMahan et al. 2018), with equal weights
+     so n_k is not sent. Re-runs A3 (on the leaked, now noisy update) and A6,
+     and reports what it costs in test AUROC.
 """
 import numpy as np
 from scipy.optimize import nnls
 
 from .cohorts import COHORTS, N_COHORTS
 from .data import pooled
+from .metrics import auroc
 from .privacy import Accountant
 from .protocol import Institution
 from .secagg_dropout import DropoutSecAgg
@@ -120,13 +129,19 @@ def tvd(p, q):
     return 0.5 * float(np.abs(np.asarray(p) - np.asarray(q)).sum())
 
 
-def demographic_inference(cfg, clients, backend, w):
+def demographic_inference(cfg, clients, backend, w, noisy=False):
+    """noisy=True: the leaked update is the institution's A7 message (clipped, plus
+    its own share of the update noise), as a colluding server would see it."""
     aux = pooled(clients, "val")
     pooled_mix = cell_mix(pooled(clients, "train"))
     rows = []
     for k in sorted(clients):
         true = cell_mix(clients[k]["train"])
-        est = infer_mix(cfg, backend, w, local_update(cfg, clients, backend, k, w), aux)
+        u = local_update(cfg, clients, backend, k, w)
+        if noisy:
+            from .protocol import dp_update
+            u = dp_update(u, cfg, 0, k, len(clients))
+        est = infer_mix(cfg, backend, w, u, aux)
         demo = lambda p: np.asarray(p).reshape(N_COHORTS, 2).sum(1)
         mi = lambda p: float(np.asarray(p).reshape(N_COHORTS, 2)[:, 1].sum())
         rows.append({"institution": k, "records_in_clear": int(len(clients[k]["train"]["y"])),
@@ -161,3 +176,47 @@ def dishonest(target, mode, factor=5.0):
             return c
     Dishonest.__name__ = f"Dishonest_{COHORTS[target]}_{mode}"
     return Dishonest
+
+
+# ------------------------------------------------------------------ A6 membership inference
+def membership_inference(backend, w, clients):
+    """Loss-threshold attack on the released global model. Members = training
+    records, non-members = held-out test records (never trained on). Score =
+    minus the record's loss. Reports the attack AUROC (0.5 = coin flip) and its
+    best advantage max(TPR - FPR), overall and per cohort."""
+    tr, te = pooled(clients, "train"), pooled(clients, "test")
+    s_in = -backend.losses(w, tr["X"], tr["y"])
+    s_out = -backend.losses(w, te["X"], te["y"])
+
+    def score(a, b):
+        y = np.r_[np.ones(len(a)), np.zeros(len(b))]
+        sc = np.r_[a, b]
+        if len(a) == 0 or len(b) == 0:
+            return {"attack_auroc": float("nan"), "advantage": float("nan"), "n_members": len(a), "n_non_members": len(b)}
+        order = np.argsort(-sc)
+        tpr = np.cumsum(y[order]) / len(a)
+        fpr = np.cumsum(1 - y[order]) / len(b)
+        return {"attack_auroc": auroc(y, sc), "advantage": float(np.max(tpr - fpr)),
+                "n_members": int(len(a)), "n_non_members": int(len(b))}
+
+    out = {"overall": score(s_in, s_out), "cohorts": {}}
+    for z, c in enumerate(COHORTS):
+        out["cohorts"][c] = score(s_in[tr["cohort"] == z], s_out[te["cohort"] == z])
+    for y, name in ((1, "MI"), (0, "normal")):
+        out[name] = score(s_in[tr["y"] == y], s_out[te["y"] == y])
+    out["YF_MI"] = score(s_in[(tr["cohort"] == COHORTS.index("YF")) & (tr["y"] == 1)],
+                         s_out[(te["cohort"] == COHORTS.index("YF")) & (te["y"] == 1)])
+    return out
+
+
+def suggested_update_clip(cfg, clients, backend, w):
+    """Median L2 norm of the institutions' first-round updates (simulation-only
+    calibration, so clipping bites on about half of them)."""
+    return float(np.median([np.linalg.norm(local_update(cfg, clients, backend, k, w)) for k in sorted(clients)]))
+
+
+def update_dp_epsilon(z, rounds, delta=1e-5):
+    acc = Accountant()
+    for t in range(rounds):
+        acc.add(str(t), z)
+    return acc.epsilon(delta) if z > 0 else float("inf")

@@ -46,6 +46,10 @@ class Config:
     min_institutions: int = 3        # minimum cohort size: a cohort is measured only if at least
     min_records: int = 30            #   this many institutions each hold this many of its records
     tvd_min_records: int = 100       # public lower bound on institution size (TVD sensitivity)
+    update_clip: float = 0.0         # mitigation (Step 6 A7): clip each institution's update to this L2 norm
+    update_noise: float = 0.0        #   and add distributed Gaussian noise z * update_clip to the sum (institution-
+                                     #   level DP on the updates); with either > 0, updates are equally weighted
+                                     #   so the record count n_k is no longer sent. 0 / 0 = protocol as on main.
     measure_every: int = 1           # Step 4 measured every k-th round
     monitor_every: int = 5           # oracle validation AUROC printed every k rounds (0 = never)
 
@@ -119,6 +123,7 @@ def fedavg_round(w, t, train_sets, backend, cfg, sa):
     global model locally and sends its masked, size-weighted update. Used
     unchanged for every reference-Shapley retraining in Step 7."""
     msgs = []
+    dp = cfg.update_clip > 0 or cfg.update_noise > 0
     for k in sa.ids:
         s = train_sets[k]
         n = len(s["y"])
@@ -127,9 +132,27 @@ def fedavg_round(w, t, train_sets, backend, cfg, sa):
             dk = backend.train_local(w, s["X"], s["y"], cfg.local_epochs, cfg.lr, cfg.batch_size, rng) - w
         else:
             dk = np.zeros_like(w)
+        if dp:
+            msgs.append(sa.mask(k, np.concatenate([dp_update(dk, cfg, t, k, len(sa.ids)), [1.0 if n else 0.0]]),
+                                f"update/{t}"))
+            continue
         msgs.append(sa.mask(k, np.concatenate([n * dk.astype(np.float64), [n]]), f"update/{t}"))
     agg = sa.aggregate(msgs, f"update/{t}")
     return (agg[:-1] / agg[-1]).astype(np.float32) if agg[-1] > 0 else np.zeros_like(w)
+
+
+def dp_update(dk, cfg, t, k, n_clients):
+    """Institution side of the A7 mitigation: clip the update to L2 norm update_clip
+    and add this institution's share of the Gaussian noise, N(0, (z C)^2 / K).
+    Institution-level DP: the summed update has sensitivity C to one whole
+    institution's data, and carries noise z C in total."""
+    d = dk.astype(np.float64)
+    if cfg.update_clip > 0:
+        d = d * min(1.0, cfg.update_clip / (float(np.linalg.norm(d)) + 1e-12))
+    if cfg.update_noise > 0:
+        rng = np.random.default_rng([cfg.seed, t, k, 777])
+        d = d + local_noise(rng, d.shape, cfg.update_clip, cfg.update_noise, n_clients)
+    return d
 
 
 def oracle_eval(backend, w, split_data):

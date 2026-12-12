@@ -18,7 +18,10 @@ skew) it computes, with DP noise off:
      rankings across orders; versus Shapley's spread across seeds.
      With --sequential, also trains the model in stages (one cohort added per
      stage, every order) and credits each stage's loss drop.
-  4. The cheap in-training estimates (Step 4 gradient alignment, summed as on
+  4. Leave-one-out (v(all) - v(all without c)) on the same models, next to
+     Shapley, and per-cohort test AUROC / sensitivity / specificity of the full
+     model and of each model trained without one cohort.
+  5. The cheap in-training estimates (Step 4 gradient alignment, summed as on
      main and averaged per round) and data share, scored against the definition.
 
 Outputs  results/contribution/<design>__mi-<level>/<backend>[-synthetic]/
@@ -43,6 +46,17 @@ def ci_pct(lo, hi):
     return f"[{100 * lo:.1f}, {100 * hi:.1f}]"
 
 
+def _perf_mean(rows):
+    """Seed-average of oracle_eval outputs: overall AUROC and per-cohort metrics."""
+    out = {"auroc": float(np.mean([r["auroc"] for r in rows])), "loss": float(np.mean([r["loss"] for r in rows])),
+           "cohorts": {}}
+    for c in COHORTS:
+        out["cohorts"][c] = {m: float(np.nanmean([r["cohorts"][c][m] for r in rows]))
+                             for m in ("auroc", "sensitivity", "specificity", "loss")}
+        out["cohorts"][c]["n"], out["cohorts"][c]["n_MI"] = rows[0]["cohorts"][c]["n"], rows[0]["cohorts"][c]["n_MI"]
+    return out
+
+
 def run(a, log=print):
     backend = make_backend(a)
     cfg = backend_config(a, backend, a.rounds)
@@ -52,7 +66,8 @@ def run(a, log=print):
     log(f"training records: {describe(clients)} | class weight {pw}")
 
     t0 = time.time()
-    table = C.coalition_table(cfg, clients, backend, a.seeds, log=log)
+    perf = {}
+    table = C.coalition_table(cfg, clients, backend, a.seeds, log=log, perf=perf)
     res = {"design": a.design, "cohort_mi": a.cohort_mi, "backend": a.backend, "synthetic": a.synthetic,
            "seeds": a.seeds, "rounds": a.rounds, "data_share": ds.tolist(), "class_weight": pw,
            "training_records": describe(clients), "utilities": {}}
@@ -65,6 +80,16 @@ def run(a, log=print):
                                "pull_ci": [(x / ds).tolist() for x in s["share_ci"]],
                                "phi_per_seed": s["phi_per_seed"].tolist()}
     ref = np.array(res["utilities"]["loss"]["share"])
+    res["leave_one_out"] = {}
+    for u in ("loss", "auroc"):
+        l = C.loo_summary(table, u)
+        res["leave_one_out"][u] = {"phi": l["phi"].tolist(), "share": l["share"].tolist(),
+                                   "share_per_seed": l["share_per_seed"].tolist(),
+                                   "share_sd_over_seeds": l["share_per_seed"].std(0).tolist(),
+                                   "sum_over_v_all": l["sum_over_v_all"],
+                                   "vs_shapley": C.agreement(l["share"], res["utilities"][u]["share"])}
+    res["performance"] = {("all" if len(S) == N_COHORTS else "without_" + COHORTS[[z for z in C.ALL if z not in S][0]]):
+                          _perf_mean(rows) for S, rows in perf.items()}
     res["cross_matrix"] = C.cross_matrix(table).tolist()
 
     # ---- training order: same value function, every order
@@ -95,10 +120,13 @@ def run(a, log=print):
         log("  sequential-training order experiment done")
 
     # ---- estimators vs the definition
-    it = C.in_training_estimates(cfg, clients, backend, a.seeds)
-    est = {"data_share": ds, "grad_sum (Step 4 on main)": it["grad_sum"].mean(0),
-           "grad_round_avg": it["grad_round_avg"].mean(0),
-           "single order (worst of 24)": om[np.argmax(np.abs(om - ref).mean(1))]}
+    est = {"data_share": ds}
+    it = {}
+    if not a.no_step4:
+        it = C.in_training_estimates(cfg, clients, backend, a.seeds)
+        est.update({"grad_sum (Step 4 on main)": it["grad_sum"].mean(0), "grad_round_avg": it["grad_round_avg"].mean(0)})
+    est.update({"single order (worst of 24)": om[np.argmax(np.abs(om - ref).mean(1))],
+           "leave-one-out": np.array(res["leave_one_out"]["loss"]["share"])})
     res["estimators"] = {k: {"share": np.asarray(v).tolist(), **C.agreement(v, ref)} for k, v in est.items()}
     res["estimators_seed_sd"] = {k: it[k].std(0).tolist() for k in it}
     res["seconds"] = time.time() - t0
@@ -132,6 +160,24 @@ def report(r):
           "|---|---|---|---|"]
     for z, c in enumerate(COHORTS):
         L.append(f"| {c} | {pct(U['loss']['share'][z])} | {pct(U['loss_bal']['share'][z])} | {pct(U['auroc']['share'][z])} |")
+    lo = r["leave_one_out"]
+    L += ["", "## Leave-one-out vs Shapley (same retrained models)", "",
+          "Leave-one-out credits a cohort with v(all) − v(all without it): only what no other cohort can replace.", "",
+          "| Cohort | Shapley share (loss) | LOO share (loss) | LOO SD over seeds | Shapley share (AUROC) | LOO share (AUROC) |",
+          "|---|---|---|---|---|---|"]
+    for z, c in enumerate(COHORTS):
+        L.append(f"| {c} | {pct(U['loss']['share'][z])} | {pct(lo['loss']['share'][z])} | "
+                 f"{100 * lo['loss']['share_sd_over_seeds'][z]:.1f} pts | {pct(U['auroc']['share'][z])} | {pct(lo['auroc']['share'][z])} |")
+    L += ["", f"LOO values add up to {100 * lo['loss']['sum_over_v_all']:.0f}% of v(all) (Shapley always adds up to 100%). "
+          f"LOO vs Shapley (loss): error {lo['loss']['vs_shapley']['mae_pts']:.1f} pts, "
+          f"τ {lo['loss']['vs_shapley']['kendall_tau']:.2f}.", "",
+          "## Test performance of the full model and of each model trained without one cohort", "",
+          "| Model | Overall AUROC | " + " | ".join(f"{c} AUROC / sens / spec" for c in COHORTS) + " |",
+          "|---|---|" + "---|" * N_COHORTS]
+    for k, p in sorted(r["performance"].items(), key=lambda kv: kv[0] != "all"):
+        L.append(f"| {k} | {p['auroc']:.3f} | " + " | ".join(
+            f"{p['cohorts'][c]['auroc']:.3f} / {pct(p['cohorts'][c]['sensitivity'])} / {pct(p['cohorts'][c]['specificity'])}"
+            for c in COHORTS) + " |")
     M = np.array(r["cross_matrix"])
     L += ["", "## Cross-contribution (Shapley value on each cohort's validation loss)", "",
           "Row = cohort whose training data is credited; column = cohort whose validation loss falls.", "",
@@ -178,6 +224,7 @@ def main():
     ap.add_argument("--backend", default="torch", choices=["torch", "numpy"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     ap.add_argument("--rounds", type=int, default=30)
+    ap.add_argument("--no-step4", action="store_true", help="skip the in-training gradient estimates (saves 1 run per seed)")
     ap.add_argument("--sequential", action="store_true", help="also run the sequential-training order experiment")
     ap.add_argument("--data", default="data")
     ap.add_argument("--results", default="results")

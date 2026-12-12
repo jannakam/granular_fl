@@ -52,3 +52,10 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             f()
             print("ok", name)
+
+
+def test_leave_one_out_and_matched_counts():
+    v = {S: float(len(S)) for S in C.COALITIONS}                      # additive game: LOO = Shapley = 1 each
+    assert np.allclose(C.leave_one_out(v), 1) and np.allclose(C.shapley(v), 1)
+    t = train_table(cohort_mi_skew(load_synthetic("demo_severe"), "matched"))
+    assert np.all(t == t.min(0))                                       # every cohort: same MI and normal counts
