@@ -16,8 +16,46 @@ Cohorts: **YM** younger men (<55), **OM** older men (55+), **YF** younger women 
 | 3. Train a federated baseline | the local model: `cohort_fl/model.py`; local-only training: `step3_local_models.py`; FedAvg: `step2_5_federated.py` | both scripts |
 | 4. Estimate demographic contribution | during each FedAvg round | `step2_5_federated.py` |
 | 5. Preserve privacy | secure aggregation (`cohort_fl/secagg.py`), DP noise and accounting (`cohort_fl/privacy.py`), minimum cohort size, `--measure-every` | `step2_5_federated.py` |
-| 6. Evaluate privacy protection (attacks) | **not implemented yet** | — |
+| 6. Evaluate privacy protection (attacks) | `cohort_fl/attacks.py`, `cohort_fl/secagg_dropout.py` | `step6_attacks.py` |
 | 7. Validate against reference Shapley values | 16-coalition retraining (`cohort_fl/ground_truth.py`); pooled analysis | `step7_reference_shapley.py`, `summarize.py` |
+
+## Redesign: contribution definition, training order and attacks
+
+Added on branch `claude/project-thread-oncj7b`. The original steps below are unchanged.
+`docs/simulation_model.md` maps every moving part, every message and the threat model;
+`docs/real_data_findings.md` has first results on the real ECGs (fast model) and
+`docs/synthetic_findings.md` on synthetic data. If physionet.org is blocked or slow,
+`python step1_download.py --mirror aws` downloads the identical files from PhysioNet's AWS copy.
+
+**Contribution is defined** as each cohort's Shapley value, where the value of a set of cohorts is
+the drop in validation loss of the federated model trained on those cohorts only, averaged over
+seeds. Data share is the null baseline; pull = Shapley share ÷ data share. Shapley averages each
+cohort's marginal gain over all 24 orders in which cohorts could be added, so it does not depend
+on training order.
+
+| Script | What it does |
+|---|---|
+| `exp_contribution.py` | seed-averaged Shapley with bootstrap intervals (pooled, cohort-balanced and AUROC utilities), 4 × 4 cross-contribution matrix, training-order spread over all 24 orders (`--sequential` also trains in stages), and the Step 4 estimates scored against the definition |
+| `exp_validate_estimator.py` | planted truth (scrambled labels, MI cases removed) and a permutation null that gives a p-value per cohort |
+| `step6_attacks.py` | Step 6: server collusion, dropout lie (pairwise vs double masking), demographic inference from a leaked update, dishonest institution inflating a cohort, poisoning institution |
+| `exp_institution_order.py` | institution training order: sequential and staggered training over many institution orders, against parallel FedAvg, in the balanced / moderate / severe demographic scenarios |
+| `run_redesign.py` | the contribution, validation and attack scripts over designs × cohort MI levels |
+
+**Scenarios.** `demo_balanced`, `demo_moderate` and `demo_severe` (Step 1) are the demographic
+scenarios: the same age/sex mix everywhere, somewhat different mixes, or specialised institutions
+(women only, men only, older only, ...). Rerun `python step1_partition.py` to create them; the
+earlier designs come out unchanged. Two kinds of skew are kept apart: `--design` moves records
+between institutions (institution skew); `--cohort-mi natural|even|moderate|severe` changes the MI rate inside each cohort's
+training data (`cohort_fl/scenarios.py`). Validation and test records never change.
+
+**No data at hand?** Add `--backend numpy --synthetic` to any of the new scripts. It uses
+synthetic feature vectors with the same counts and partitions (`cohort_fl/synthetic.py`) and runs
+in seconds to minutes. Tests: `python tests/test_redesign.py`.
+
+**Cost on real data.** Each Shapley estimate retrains 15 coalitions per seed, so
+`exp_contribution.py` with 5 seeds is about 75 federated trainings (`--sequential` adds 48 more
+short ones), and `exp_validate_estimator.py` repeats that for every check and shuffle. With the
+CNN, start with one design, 3 seeds and `--permutations 10`, or run the grid on a GPU.
 
 ## The data (Step 1, already run)
 
@@ -217,5 +255,6 @@ The whole 5 × 3 grid is several hours on CPU and much faster on a GPU. To try i
   a warning.
 - **Small test cohorts.** Younger women have only 12 MI cases in the test fold. Their released
   (noisy) sensitivity is unreliable, so use the simulation-only values to study it.
-- **Step 6** (membership inference, gradient reconstruction, demographic inference attacks)
-  is not implemented.
+- **Step 6** covers secure-aggregation attacks, demographic inference from a leaked update, and
+  dishonest or poisoning institutions. Membership inference and full gradient reconstruction
+  of single ECGs are not implemented.

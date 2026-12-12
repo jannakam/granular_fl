@@ -29,6 +29,8 @@ from cohort_fl.cohorts import COHORTS, SPLIT_BY_FOLD, cohort_index, label_record
 from cohort_fl.wfdb_io import read_record
 
 BASE_URL = "https://physionet.org/files/ptb-xl/1.0.3/"
+MIRRORS = {"physionet": BASE_URL,
+           "aws": "https://physionet-open.s3.amazonaws.com/ptb-xl/1.0.3/"}   # PhysioNet's open-data copy on AWS
 
 
 def download(url, dst, tries=4):
@@ -75,7 +77,11 @@ def main():
     ap.add_argument("--workers", type=int, default=8, help="parallel downloads")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--raw-dir", default=None, help="where WFDB files go (default <out>/raw)")
+    ap.add_argument("--mirror", default="physionet", choices=list(MIRRORS),
+                    help="aws = PhysioNet's identical copy on AWS Open Data, if physionet.org is slow or blocked")
     a = ap.parse_args()
+    global BASE_URL
+    BASE_URL = MIRRORS[a.mirror]
     raw = a.raw_dir or os.path.join(a.out, "raw")
     os.makedirs(a.out, exist_ok=True)
 

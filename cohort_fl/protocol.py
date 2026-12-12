@@ -149,12 +149,14 @@ def oracle_eval(backend, w, split_data):
 
 
 # ================================================================ server
-def run_protocol(cfg, clients, backend, log=print):
+def run_protocol(cfg, clients, backend, log=print, institution_cls=None):
+    """institution_cls: optional {institution id: Institution subclass}, used by
+    step6_attacks.py to plant a dishonest institution. Default: all honest."""
     ids = sorted(clients)
     K, levels, main = len(ids), cfg.levels(), cfg.noise
     sa = SecureAggregator(ids, seed=cfg.seed + 1)
     acct = {z: Accountant() for z in levels}
-    inst = {k: Institution(k, clients[k], backend, cfg, sa, K) for k in ids}
+    inst = {k: (institution_cls or {}).get(k, Institution)(k, clients[k], backend, cfg, sa, K) for k in ids}
 
     def release(tag, fn, sensitivity, shape=None):
         """Every institution sends fn(institution); the server sees one noisy total per level."""
