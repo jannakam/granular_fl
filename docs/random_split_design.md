@@ -39,15 +39,45 @@ bash run_random_split.sh            # from a checkout of this branch; logs in re
 |---|---|---|
 | 1 | Download the entire set into `data_full/` (reuses the ECGs already in `data/raw`) | ~5 min |
 | 2 | Partition (only this design) | seconds |
-| 3 | Contribution: 16 coalitions × 5 seeds, Shapley + leave-one-out + per-cohort test metrics | ~50 min |
-| 4 | Leave-one-out vs Shapley table | seconds |
-| 5 | Training order: 3 modes × 6 hospital orders × 2 seeds, no coalition retraining | ~40 min |
+| 2b | `report_hospitals.py`: ECGs and MI per hospital × cohort; picks the most evenly mixed hospital | seconds |
+| 3 | Contribution across the whole federation: 16 coalitions × 5 seeds, Shapley + LOO + AUROC + per-cohort test metrics + cohort-order spread | ~45 min |
+| 3b, 3c | The same inside hospital 1 (women only) and inside the most evenly mixed hospital, each training alone | ~15 min each |
+| 4 | Leave-one-out vs Shapley table for all three | seconds |
+| 5 | Hospital training order: 3 modes × 6 hospital orders × 2 seeds, no coalition retraining | ~40 min |
+
+Total about 2 h. Outputs: `results/contribution/random_one_skewed__mi-natural[__hospital<k>-local]/torch/contribution.md|json`,
+`results/hospitals/random_one_skewed/hospitals.md`, `results/institution_order/torch_random_one_skewed/`.
+
+## Per-hospital contribution and training order (for the slides)
+
+`exp_contribution.py --hospital k --scope local` trains hospital k alone on every coalition of its own
+cohorts (validated on the pooled validation set of all hospitals) and reports, for that hospital, the
+cohort mix, Shapley / leave-one-out / AUROC shares, the single-order min / max over all 24 cohort
+orders, and each cohort's credit when added first vs last. Running it for hospital 1 and the most even
+hospital gives the side-by-side comparison for "does training order matter".
+
+`--scope federation` instead keeps the other five hospitals training and cuts only hospital k's data.
+On the fast model, one hospital's cohorts then move the global validation loss by under 0.001, inside
+the seed noise, so shares are meaningless; that is why `local` is the default.
+
+Fast-model check (numpy, 2 seeds) of the two hospitals:
+
+| | Hospital 1 (women only) | Hospital 4 (most even) |
+|---|---|---|
+| Shapley share, loss | YF −1%, OF 101% | YM 27%, OM 44%, YF −5%, OF 34% |
+| Single-order range, widest cohort | OF 98% to 104% | OM 12% to 121% |
+| Kendall's W over the 24 orders | 0.60 | 0.35 |
+| Credit when added first vs last | (two cohorts only) | YM 65% vs 3%, OM 82% vs 14%, OF 73% vs 3% |
+
+So on the fast model, cohort order barely matters in the women-only hospital (two cohorts, one of which
+carries almost all the MI cases) and matters a lot in the mixed hospital; Shapley removes it in both.
 
 **Where the times come from.** The Mac logs (`results/cnn_logs/q2_3…q3_1`) show one 45-run
 contribution study (15 coalitions × 3 seeds) on the 4,717-record subset took 12–15 min, about
 18 s per coalition run. Training time scales with records, and the full set has 2.0× as many,
 so a coalition run takes ~35 s: ~45 min for 5 seeds (~30 min for 3). A run on all four cohorts
-takes ~65 s, so step 5's 36 runs take ~40 min. Total about 1.5 h.
+takes ~65 s, so step 5's 36 runs take ~40 min. A hospital training alone has ~1/6 of the records,
+so its 80 runs take ~15 min.
 
 ## Fast-model check in the container (numpy backend, 2 seeds, not for the paper)
 
