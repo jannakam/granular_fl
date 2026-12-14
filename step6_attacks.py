@@ -46,7 +46,7 @@ def shares(res, z):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--design", default="realistic", choices=DESIGNS)
+    ap.add_argument("--design", default="random_one_skewed", choices=DESIGNS)
     ap.add_argument("--backend", default="torch", choices=["torch", "numpy"])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--rounds", type=int, default=30)

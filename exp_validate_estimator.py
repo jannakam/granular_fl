@@ -46,7 +46,7 @@ def shares(cfg, clients, backend, seeds, log):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--design", default="controlled_even", choices=DESIGNS)
+    ap.add_argument("--design", default="random_one_skewed", choices=DESIGNS)
     ap.add_argument("--cohort-mi", default="natural", choices=list(COHORT_MI_LEVELS))
     ap.add_argument("--backend", default="torch", choices=["torch", "numpy"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])

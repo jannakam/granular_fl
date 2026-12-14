@@ -37,7 +37,7 @@ from cohort_fl.data import pooled, restrict
 from cohort_fl.ordering import MODES, balanced_orders, train_ordered
 from cohort_fl.protocol import oracle_eval
 
-SCENARIOS = ["demo_balanced", "demo_moderate", "demo_severe"]
+SCENARIOS = ["random_one_skewed"]          # earlier: demo_balanced, demo_moderate, demo_severe (pass --designs)
 
 
 def one_run(cfg, clients, backend, mode, order, seed, shapley):

@@ -15,6 +15,18 @@ Five partition designs, all over the same records:
   demo_balanced           demographic skew: the same age/sex mix everywhere,
   demo_moderate           somewhat different mixes, or specialised
   demo_severe             institutions (women only, men only, older only ...)
+  random_one_skewed       THE design from here on. Every patient goes to one of
+                          the six institutions at random, except that
+                          institution 1 is severely skewed: it only takes one
+                          group (default women only, --skewed-group) and is
+                          about as large as the others. Institutions 2-6 are
+                          random mixes of everyone.
+
+By default only random_one_skewed is written; --all-designs also rewrites the
+earlier designs above (kept so older results can be reproduced).
+Use it on the entire dataset:
+    python step1_download.py --mirror aws --per-cell 0 --out data_full
+    python step1_partition.py --data data_full
 
 Every design keeps each cohort at >= --min-institutions institutions with
 >= --min-train training records, so no cohort is suppressed by the
@@ -67,6 +79,14 @@ SPECIALISED = {
     6: ("Community clinic",        [0.5, 0.0, 1.0, 0.0]),
 }
 DEMOGRAPHIC = {"demo_balanced": 0.0, "demo_moderate": 0.35, "demo_severe": 1.0}
+# Random designs: which patients the one skewed institution may take.
+#                                   cohort indices (YM 0, OM 1, YF 2, OF 3)
+SKEWED_GROUPS = {"women": [2, 3], "men": [0, 1], "older": [1, 3], "younger": [0, 2],
+                 "YM": [0], "OM": [1], "YF": [2], "OF": [3]}
+SKEWED_NAMES = {"women": "Women's hospital", "men": "Men's / veterans' hospital", "older": "Geriatric centre",
+                "younger": "Young adults' clinic", "YM": "Younger men only", "OM": "Older men only",
+                "YF": "Younger women only", "OF": "Older women only"}
+RANDOM = ["random_one_skewed"]
 TARGETS = {"controlled_even": 0.05, "controlled_mild": 0.20,
            "controlled_moderate": 0.35, "controlled_severe": 0.50}
 
@@ -129,6 +149,25 @@ def demographic(pat, lam, rng):
     return assign_by_shares(pat, shares, rng)
 
 
+def random_split(pat, rng, skewed_group=None):
+    """Each patient goes to an institution chosen uniformly at random.
+
+    With skewed_group, institution 1 only takes patients from that group: it
+    receives a random fraction f of the group, with f set so that its expected
+    size equals the others' (N / 6), capped at the whole group. Everyone else
+    (the rest of the group and all other patients) is spread uniformly at random
+    over institutions 2-6. MI and normal records follow the patients, so each
+    institution keeps its groups' natural MI rates."""
+    n = len(pat)
+    if skewed_group is None:
+        return rng.integers(1, N_CLIENTS + 1, size=n)
+    in_group = np.isin(pat.cohort.values, SKEWED_GROUPS[skewed_group])
+    f = min(1.0, n / N_CLIENTS / max(in_group.sum(), 1))
+    out = rng.integers(2, N_CLIENTS + 1, size=n)
+    out[in_group & (rng.random(n) < f)] = 1
+    return out
+
+
 def controlled(pat, rng, targets, draws, min_inst, min_train, min_size):
     """Random Dirichlet splits over a range of concentrations; keep, for each
     target, the feasible draw whose mean joint TVD is closest to it."""
@@ -173,6 +212,10 @@ def main():
     ap.add_argument("--min-institutions", type=int, default=3)
     ap.add_argument("--min-train", type=int, default=40, help="training records per cohort at those institutions")
     ap.add_argument("--min-size", type=int, default=150, help="minimum records per institution")
+    ap.add_argument("--all-designs", action="store_true",
+                    help="also write the earlier designs (realistic, controlled_*, demo_*)")
+    ap.add_argument("--skewed-group", default="women", choices=list(SKEWED_GROUPS),
+                    help="who the one skewed institution in random_one_skewed takes")
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
 
@@ -180,15 +223,20 @@ def main():
     pat = (rec.sort_values("ecg_id").groupby("patient_id")
               .agg(cohort=("cohort", "first"), label=("label", "max"), split=("split", "first")).reset_index())
 
-    designs = {"realistic": (realistic(pat, rng), None,
-                             {k: v[0] for k, v in REALISTIC.items()})}
-    for name, (client, alpha) in controlled(pat, rng, TARGETS, a.draws, a.min_institutions,
-                                            a.min_train, a.min_size).items():
-        designs[name] = (client, alpha, {k: f"Institution {k}" for k in range(1, N_CLIENTS + 1)})
-    drng = np.random.default_rng(a.seed + 1000)        # separate stream: earlier designs are unchanged
-    for name, lam in DEMOGRAPHIC.items():
-        names = {k: (SPECIALISED[k][0] if lam >= 1 else f"Institution {k}") for k in range(1, N_CLIENTS + 1)}
-        designs[name] = (demographic(pat, lam, drng), None, names)
+    designs = {}
+    if a.all_designs:
+        designs["realistic"] = (realistic(pat, rng), None, {k: v[0] for k, v in REALISTIC.items()})
+        for name, (client, alpha) in controlled(pat, rng, TARGETS, a.draws, a.min_institutions,
+                                                a.min_train, a.min_size).items():
+            designs[name] = (client, alpha, {k: f"Institution {k}" for k in range(1, N_CLIENTS + 1)})
+        drng = np.random.default_rng(a.seed + 1000)        # separate stream: earlier designs are unchanged
+        for name, lam in DEMOGRAPHIC.items():
+            names = {k: (SPECIALISED[k][0] if lam >= 1 else f"Institution {k}") for k in range(1, N_CLIENTS + 1)}
+            designs[name] = (demographic(pat, lam, drng), None, names)
+    rrng = np.random.default_rng(a.seed + 2000)        # separate stream again
+    designs["random_one_skewed"] = (random_split(pat, rrng, a.skewed_group), None,
+                                    {1: SKEWED_NAMES[a.skewed_group],
+                                     **{k: f"Institution {k}" for k in range(2, N_CLIENTS + 1)}})
 
     out_root = os.path.join(a.data, "partitions")
     md = ["# Partitions", "",
@@ -199,7 +247,9 @@ def main():
           "|---|---|---|---|"]
     config = {"seed": a.seed, "min_institutions": a.min_institutions, "min_train": a.min_train,
               "realistic": {k: {"name": v[0], "cohort_weights": dict(zip(COHORTS, v[1])), "mi_factor": v[2]}
-                            for k, v in REALISTIC.items()}, "controlled": {}}
+                            for k, v in REALISTIC.items()}, "controlled": {},
+              "random_one_skewed": {"skewed_institution": 1, "skewed_group": a.skewed_group,
+                                    "cohorts": [COHORTS[z] for z in SKEWED_GROUPS[a.skewed_group]]}}
     sections = []
     for name, (client, alpha, names) in designs.items():
         pmap = dict(zip(pat.patient_id, client))

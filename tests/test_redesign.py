@@ -59,3 +59,13 @@ def test_leave_one_out_and_matched_counts():
     assert np.allclose(C.leave_one_out(v), 1) and np.allclose(C.shapley(v), 1)
     t = train_table(cohort_mi_skew(load_synthetic("demo_severe"), "matched"))
     assert np.all(t == t.min(0))                                       # every cohort: same MI and normal counts
+
+
+def test_random_one_skewed_has_one_women_only_institution():
+    cl = load_synthetic("random_one_skewed")
+    coh = lambda k: np.concatenate([cl[k][s]["cohort"] for s in ("train", "val", "test")])
+    assert set(np.unique(coh(1))) <= {2, 3}                      # institution 1: women only
+    for k in range(2, 7):
+        assert set(np.unique(coh(k))) == {0, 1, 2, 3}           # the rest: random mix of everyone
+    sizes = np.array([len(coh(k)) for k in range(1, 7)])
+    assert sizes.min() > 0.75 * sizes.mean() and sizes.max() < 1.25 * sizes.mean()

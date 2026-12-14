@@ -19,3 +19,4 @@ results/
 *.h5
 *.pt
 *.pth
+data_full/
