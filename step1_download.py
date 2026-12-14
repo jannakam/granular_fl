@@ -10,6 +10,8 @@ What it does
   3. Keeps one ECG per patient (their first) and up to --per-cell patients from
      each cohort x diagnosis cell. Scarce cells (MI in younger women and men)
      are kept whole, so the cohorts keep their natural differences in MI rate.
+     --per-cell 0 keeps every MI / normal patient (the entire dataset);
+     use it with --out data_full so the subset in data/ is left alone.
   4. Downloads those ECGs at 100 Hz (10 s, 12 leads) — about 140 MB, resumable.
 
 Outputs (in --out, default data/)
@@ -66,6 +68,8 @@ def label_all(meta):
 def select(df, per_cell, seed):
     first = df.sort_values("ecg_id").drop_duplicates("patient_id")
     rng = np.random.default_rng(seed)
+    if not per_cell:                                # 0 = the entire dataset: every MI / normal patient
+        return first.sort_values("ecg_id")
     parts = [g.iloc[rng.permutation(len(g))[:per_cell]] for _, g in first.groupby(["cohort", "label"])]
     return pd.concat(parts).sort_values("ecg_id")
 
@@ -73,7 +77,8 @@ def select(df, per_cell, seed):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default="data")
-    ap.add_argument("--per-cell", type=int, default=900, help="max patients per cohort x diagnosis cell")
+    ap.add_argument("--per-cell", type=int, default=900, help="max patients per cohort x diagnosis cell; 0 = keep every patient "
+                         "(the entire MI / normal dataset: 11,908 patients, ~330 MB download)")
     ap.add_argument("--workers", type=int, default=8, help="parallel downloads")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--raw-dir", default=None, help="where WFDB files go (default <out>/raw)")

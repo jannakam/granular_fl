@@ -83,6 +83,9 @@ def _partition(rec, design, seed):
         return p1.realistic(pat, rng)
     if design in p1.DEMOGRAPHIC:
         return p1.demographic(pat, p1.DEMOGRAPHIC[design], np.random.default_rng(1042 + seed))
+    if design in p1.RANDOM:
+        return p1.random_split(pat, np.random.default_rng(2042 + seed),
+                               "women" if design == "random_one_skewed" else None)
     designs = p1.controlled(pat, rng, p1.TARGETS, draws=600, min_inst=3, min_train=40, min_size=150)
     return designs[design][0]
 

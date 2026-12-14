@@ -93,10 +93,19 @@ def evaluate(backend, w, val):
     return out
 
 
-def coalition_table(cfg, clients, backend, seeds, log=print, perf=None):
+def coalition_table(cfg, clients, backend, seeds, log=print, perf=None, hospital=None, scope="federation"):
     """{S: {utility: array over seeds of v(S)}}, v relative to the untrained model.
     perf: optional dict, filled with {S: [per-seed per-cohort test metrics]} for the
-    full model and the four leave-one-cohort-out models (len(S) >= 3)."""
+    full model and the four leave-one-cohort-out models (len(S) >= 3).
+
+    hospital: if set, only that institution's training data is cut down to the
+    cohorts in S; every other institution keeps all its data. v is then relative
+    to the federation trained without that hospital (S = empty), so the Shapley
+    values split what this one hospital adds to the global model among its cohorts.
+    scope="local": the hospital trains alone on its cohorts in S (no other
+    hospitals); v relative to the untrained model, validated on the pooled
+    validation set of all hospitals."""
+    local = hospital is not None and scope == "local"
     from .protocol import oracle_eval
     val = pooled(clients, "val")
     test = pooled(clients, "test")
@@ -104,11 +113,15 @@ def coalition_table(cfg, clients, backend, seeds, log=print, perf=None):
     for s in seeds:
         w0 = init_model(backend, clients, s)
         base = evaluate(backend, w0, val)
+        if hospital is not None and not local:
+            ts = {k: restrict(clients[k]["train"], ()) if k == hospital else clients[k]["train"] for k in clients}
+            base = evaluate(backend, train_fedavg(cfg, ts, backend, s), val)
         for S in COALITIONS:
             if not S:
                 ev = base
             else:
-                ts = {k: restrict(clients[k]["train"], S) for k in clients}
+                ts = {k: restrict(clients[k]["train"], S) if hospital is None or k == hospital else clients[k]["train"]
+                      for k in clients if not local or k == hospital}
                 w = train_fedavg(cfg, ts, backend, s)
                 ev = evaluate(backend, w, val)
                 if perf is not None and len(S) >= N_COHORTS - 1:
@@ -214,9 +227,11 @@ def in_training_estimates(cfg, clients, backend, seeds, clip=None):
     return {k: np.array(v) for k, v in out.items()}
 
 
-def data_share(clients):
+def data_share(clients, hospital=None):
     n = np.zeros(N_COHORTS)
-    for c in clients.values():
+    for k, c in clients.items():
+        if hospital is not None and k != hospital:
+            continue
         n += np.bincount(c["train"]["cohort"], minlength=N_COHORTS)
     return n / n.sum()
 

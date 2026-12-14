@@ -2,11 +2,11 @@
 import os
 
 DESIGNS = ["realistic", "controlled_even", "controlled_mild", "controlled_moderate", "controlled_severe",
-           "demo_balanced", "demo_moderate", "demo_severe"]
+           "demo_balanced", "demo_moderate", "demo_severe", "random_iid", "random_one_skewed"]
 
 
 def add_common(ap):
-    ap.add_argument("--design", default="realistic", choices=DESIGNS)
+    ap.add_argument("--design", default="random_one_skewed", choices=DESIGNS)
     ap.add_argument("--backend", default="torch", choices=["torch", "numpy"],
                     help="torch = the CNN (thesis model); numpy = fast logistic model for checks")
     ap.add_argument("--seed", type=int, default=0)

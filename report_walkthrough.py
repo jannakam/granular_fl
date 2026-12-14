@@ -36,10 +36,10 @@ def load(path):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--design", default="demo_balanced", choices=DESIGNS)
+    ap.add_argument("--design", default="random_one_skewed", choices=DESIGNS)
     ap.add_argument("--backend", default="torch", choices=["torch", "numpy"])
     ap.add_argument("--cohort", default="YF", choices=COHORTS)
-    ap.add_argument("--attacks-design", default="demo_severe", choices=DESIGNS, help="design of the A6/A7 run")
+    ap.add_argument("--attacks-design", default="random_one_skewed", choices=DESIGNS, help="design of the A6/A7 run")
     ap.add_argument("--data", default="data")
     ap.add_argument("--results", default="results")
     ap.add_argument("--device", default=None)

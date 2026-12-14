@@ -62,13 +62,17 @@ def run(a, log=print):
     cfg = backend_config(a, backend, a.rounds)
     clients = cohort_mi_skew(load_clients(a, backend), a.cohort_mi, seed=0)
     pw = C.set_class_weight(backend, clients)
-    ds = C.data_share(clients)
+    ds = C.data_share(clients, a.hospital)
     log(f"training records: {describe(clients)} | class weight {pw}")
+    if a.hospital is not None:
+        log(f"hospital {a.hospital} only: {describe({a.hospital: clients[a.hospital]})}")
 
     t0 = time.time()
     perf = {}
-    table = C.coalition_table(cfg, clients, backend, a.seeds, log=log, perf=perf)
-    res = {"design": a.design, "cohort_mi": a.cohort_mi, "backend": a.backend, "synthetic": a.synthetic,
+    table = C.coalition_table(cfg, clients, backend, a.seeds, log=log, perf=perf, hospital=a.hospital,
+                              scope=a.scope)
+    res = {"design": a.design, "hospital": a.hospital, "scope": a.scope if a.hospital else None,
+           "hospital_training_records": describe({a.hospital: clients[a.hospital]}) if a.hospital else None, "cohort_mi": a.cohort_mi, "backend": a.backend, "synthetic": a.synthetic,
            "seeds": a.seeds, "rounds": a.rounds, "data_share": ds.tolist(), "class_weight": pw,
            "training_records": describe(clients), "utilities": {}}
     for u in ("loss", "loss_bal", "auroc"):
@@ -97,12 +101,16 @@ def run(a, log=print):
     om = np.array([C.share(C.order_marginals(mean_v, o)) for o in C.ORDERS])
     first = {COHORTS[c]: C.share(np.mean([C.order_marginals(mean_v, o) for o in C.ORDERS if o[0] == c], 0)).tolist()
              for c in range(N_COHORTS)}
+    last = {COHORTS[c]: C.share(np.mean([C.order_marginals(mean_v, o) for o in C.ORDERS if o[-1] == c], 0)).tolist()
+            for c in range(N_COHORTS)}
     seed_shares = np.array([C.share(p) for p in res["utilities"]["loss"]["phi_per_seed"]])
     res["order"] = {
         "single_order_share_min": om.min(0).tolist(), "single_order_share_max": om.max(0).tolist(),
         "single_order_share_sd": om.std(0).tolist(),
         "kendalls_w_orders": C.kendalls_w([C.ranks(r) for r in om]),
-        "mean_share_when_first": first,
+        "mean_share_when_first": first, "mean_share_when_last": last,
+        "own_share_when_first": [first[c][z] for z, c in enumerate(COHORTS)],
+        "own_share_when_last": [last[c][z] for z, c in enumerate(COHORTS)],
         "shapley_share_sd_over_seeds": seed_shares.std(0).tolist() if len(seed_shares) > 1 else None,
         "kendalls_w_shapley_seeds": C.kendalls_w([C.ranks(r) for r in seed_shares]),
         "order_average_equals_shapley": bool(np.allclose(
@@ -144,8 +152,18 @@ def report(r):
          f"Seeds {r['seeds']}, {r['rounds']} FedAvg rounds, DP noise off. Training records: {r['training_records']}.", "",
          "**Definition.** Contribution = Shapley value of the cohort, with value v(S) = drop in validation loss "
          "of the federated model trained on cohorts S only, averaged over seeds. Share = its fraction of the total. "
-         "Pull = share / data share: above 1 means the cohort teaches the model more than its size suggests.", "",
-         "## Contribution (validation loss, pooled)", "",
+         "Pull = share / data share: above 1 means the cohort teaches the model more than its size suggests.", ""]
+    if r.get("hospital") and r.get("scope") == "local":
+        L += [f"**Hospital {r['hospital']} alone.** The model is trained at hospital {r['hospital']} only, on each "
+              "coalition of its cohorts (no other hospitals). v(S) = drop in validation loss on the pooled validation "
+              "set of all hospitals, against the untrained model. Data share = the hospital's own mix: "
+              f"{r['hospital_training_records']}.", ""]
+    elif r.get("hospital"):
+        L += [f"**Hospital {r['hospital']} within the federation.** Only hospital {r['hospital']}'s training data is cut to each "
+              "coalition; the other hospitals keep all theirs. v(S) = drop in validation loss against the federation "
+              f"trained without hospital {r['hospital']}, so the values split what this hospital adds to the global "
+              f"model among its cohorts. Data share = the hospital's own mix: {r['hospital_training_records']}.", ""]
+    L += ["## Contribution (validation loss, pooled)", "",
          "| Cohort | Data share | Shapley value (loss units) | Shapley share | 95% CI | Pull | Pull 95% CI |",
          "|---|---|---|---|---|---|---|"]
     u = U["loss"]
@@ -194,6 +212,11 @@ def report(r):
         L.append(f"| {c} | {pct(u['share'][z])} | {pct(o['single_order_share_min'][z])} | "
                  f"{pct(o['single_order_share_max'][z])} | {100 * o['single_order_share_sd'][z]:.1f} pts | "
                  f"{'—' if sd_seed is None else f'{100 * sd_seed[z]:.1f} pts'} |")
+    if "own_share_when_first" in o:
+        L += ["", "Credit by position (average over the 6 orders with the cohort in that position):", "",
+              "| Cohort | Share when added first | Share when added last |", "|---|---|---|"]
+        L += [f"| {c} | {pct(o['own_share_when_first'][z])} | {pct(o['own_share_when_last'][z])} |"
+              for z, c in enumerate(COHORTS)]
     L += ["", f"Ranking agreement across the 24 orders (Kendall's W, 1 = identical): **{o['kendalls_w_orders']:.2f}**. "
           f"Across seeds for Shapley: **{o['kendalls_w_shapley_seeds']:.2f}**. "
           f"Average over orders equals Shapley: {o['order_average_equals_shapley']}.", ""]
@@ -219,12 +242,19 @@ def report(r):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--design", default="controlled_even", choices=DESIGNS)
+    ap.add_argument("--design", default="random_one_skewed", choices=DESIGNS)
     ap.add_argument("--cohort-mi", default="natural", choices=list(COHORT_MI_LEVELS))
     ap.add_argument("--backend", default="torch", choices=["torch", "numpy"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     ap.add_argument("--rounds", type=int, default=30)
     ap.add_argument("--no-step4", action="store_true", help="skip the in-training gradient estimates (saves 1 run per seed)")
+    ap.add_argument("--hospital", type=int, default=None,
+                    help="contribution of the cohorts inside one hospital: only its data is cut to each "
+                         "coalition, the other hospitals keep all theirs (16 runs per seed, all near full size)")
+    ap.add_argument("--scope", default="local", choices=["local", "federation"],
+                    help="with --hospital: local = the hospital trains alone on each coalition of its cohorts "
+                         "(fast, clear signal); federation = the other hospitals keep training with it "
+                         "(one hospital's cohorts then move the global model very little)")
     ap.add_argument("--sequential", action="store_true", help="also run the sequential-training order experiment")
     ap.add_argument("--data", default="data")
     ap.add_argument("--results", default="results")
@@ -233,7 +263,10 @@ def main():
     a = ap.parse_args()
 
     res, coal = run(a)
-    out = os.path.join(a.results, "contribution", f"{a.design}__mi-{a.cohort_mi}",
+    if a.hospital is not None and (a.sequential or not a.no_step4):
+        raise SystemExit("--hospital goes with --no-step4 and without --sequential")
+    out = os.path.join(a.results, "contribution", f"{a.design}__mi-{a.cohort_mi}"
+                       + (f"__hospital{a.hospital}-{a.scope}" if a.hospital is not None else ""),
                        a.backend + ("-synthetic" if a.synthetic else ""))
     os.makedirs(out, exist_ok=True)
     json.dump(res, open(os.path.join(out, "contribution.json"), "w"), indent=1, default=float)

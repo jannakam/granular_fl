@@ -59,3 +59,27 @@ def test_leave_one_out_and_matched_counts():
     assert np.allclose(C.leave_one_out(v), 1) and np.allclose(C.shapley(v), 1)
     t = train_table(cohort_mi_skew(load_synthetic("demo_severe"), "matched"))
     assert np.all(t == t.min(0))                                       # every cohort: same MI and normal counts
+
+
+def test_random_one_skewed_has_one_women_only_institution():
+    cl = load_synthetic("random_one_skewed")
+    coh = lambda k: np.concatenate([cl[k][s]["cohort"] for s in ("train", "val", "test")])
+    assert set(np.unique(coh(1))) <= {2, 3}                      # institution 1: women only
+    for k in range(2, 7):
+        assert set(np.unique(coh(k))) == {0, 1, 2, 3}           # the rest: random mix of everyone
+    sizes = np.array([len(coh(k)) for k in range(1, 7)])
+    assert sizes.min() > 0.75 * sizes.mean() and sizes.max() < 1.25 * sizes.mean()
+
+
+def test_hospital_scope_local_only_credits_its_cohorts():
+    from cohort_fl.backends import get_backend
+    from cohort_fl.protocol import Config
+    b = get_backend("numpy")
+    cl = load_synthetic("random_one_skewed")
+    C.set_class_weight(b, cl)
+    cfg = Config(design="random_one_skewed", backend="numpy", seed=0, rounds=3, local_epochs=1, lr=0.05,
+                 batch_size=64, noise=0.0, clip=2.0, monitor_every=0)
+    t = C.coalition_table(cfg, cl, b, [0], hospital=1, scope="local")
+    phi = C.shapley({S: float(t[S]["loss"].mean()) for S in t})
+    assert np.allclose(phi[:2], 0)                                # hospital 1 has no men: they add nothing
+    assert np.isclose(phi.sum(), t[C.ALL]["loss"].mean())
