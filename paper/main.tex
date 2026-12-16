@@ -1,0 +1,409 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric,backgrounds}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}}
+\input{figures/results.tex}
+
+\definecolor{cYM}{HTML}{257DE0}
+\definecolor{cOM}{HTML}{F47230}
+\definecolor{cYF}{HTML}{00B894}
+\definecolor{cOF}{HTML}{F2A600}
+\definecolor{ink2}{HTML}{666666}
+\definecolor{crit}{HTML}{DC3C3D}
+\newcommand{\YM}{\textsc{ym}}
+\newcommand{\OM}{\textsc{om}}
+\newcommand{\YF}{\textsc{yf}}
+\newcommand{\OF}{\textsc{of}}
+\newcommand{\vS}{v}
+\newcommand{\pull}{\pi}
+
+\begin{document}
+
+\title{Who Teaches the Model? Order-Invariant Demographic Contribution Estimation for Federated Myocardial Infarction Detection under Double-Masked Secure Aggregation}
+
+\author{Janna~Kalmuqaisib%
+\thanks{Manuscript prepared December 2026. Code and results: \url{https://github.com/jannakam/granular_fl}.}}
+
+\markboth{Manuscript draft, December~2026}{Kalmuqaisib: Demographic Contribution Estimation in Secure Federated Learning}
+
+\maketitle
+
+\begin{abstract}
+Contribution estimation in federated learning (FL) is almost always posed at the level of participants: which hospital deserves credit for the global model. For clinical fairness the more pressing question is which \emph{patient group} the model learned from, and whether some groups are learned from far less than their numbers suggest. We formulate demographic-cohort contribution as an exact Shapley value over coalitions of cohorts, with value defined as the drop in validation loss of a model federated on that coalition alone, and we use each cohort's data share as the null against which over- and under-contribution (\emph{pull}) is measured. Because the number of demographic cohorts is small, the Shapley value is computed exactly, and by construction it is invariant to the order in which groups or institutions are credited. We evaluate the definition on myocardial infarction (MI) detection from all 11{,}908 eligible PTB-XL patients, split into younger and older men and women and distributed over six simulated hospitals, one of which treats only women. With a 1-D residual CNN (test AUROC 0.975), single-order attributions of the same models range from $-0.6\%$ to $99.1\%$ per cohort, whereas the order-averaged Shapley value has a seed standard deviation of 2.6--8.3 points; leave-one-out credits only 12\% of the model's value. Younger women contribute nothing measurable to validation loss ($-2.7\%$, 95\% CI $[-9.5, 5.3]$) despite making up 22\% of the data, yet 23\% of the ranking (AUROC) value; a size-matched control indicates that their scarcity of MI cases (5\%) rather than their demographic identity drives the gap. Every message is protected by double-masked secure aggregation with X25519 key agreement and Shamir secret sharing, which we implement and attack. Double masking closes the dropout-lie attack that reads a single hospital's update under pairwise masking with no collusion, and tolerates honest dropouts, but a server that \emph{isolates} a victim by declaring other hospitals dropped still learns sums of only $t-c$ honest updates with $c$ colluders, exposing the victim once $c \geq t-1$. We further show that per-cohort contributions computed inside the protocol can be inflated undetectably by a single dishonest hospital and that poisoning by one hospital is blamed on a demographic group, and we quantify the utility cost of institution-level differential privacy as a mitigation.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Federated learning, contribution estimation, Shapley value, secure aggregation, double masking, differential privacy, algorithmic fairness, electrocardiography, myocardial infarction.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{F}{ederated} learning (FL) lets hospitals train a shared model without pooling patient records~\cite{mcmahan2017fedavg,rieke2020future,sheller2020federated}. Each institution trains locally and sends only a model update; a server averages the updates, usually under secure aggregation so that it sees nothing but their sum~\cite{bonawitz2017secagg,kairouz2021advances}. Once several institutions share a model, a natural question is how much each one contributed. A large literature answers it at the level of \emph{participants}, using Shapley values~\cite{shapley1953} computed by retraining~\cite{ghorbani2019datashapley,jia2019efficient}, by reconstruction from stored gradients~\cite{song2019profit,liu2022gtg}, or within each round~\cite{wang2020principled}.
+
+In medicine, however, the participant is rarely the unit that matters for fairness. Clinical AI has repeatedly been shown to underperform on groups that are under-represented or under-diagnosed in its training data~\cite{obermeyer2019dissecting,seyyed2021underdiagnosis,rajkomar2018fairness,noseworthy2020bias}. Myocardial infarction (MI) is a sharp example: women, especially younger women, present with MI less often and less typically, and are under-diagnosed relative to men~\cite{mehta2016womenami}. A federated MI detector can therefore have \emph{data} from younger women at every hospital and still learn almost nothing from them. Participant-level contribution cannot see this: a hospital's credit mixes all its patients, and two hospitals with the same credit can hold very different demographic mixes.
+
+This paper asks a different question: \emph{how much did each demographic group teach the federated model?} Answering it raises three problems that the participant-level literature does not face together.
+
+\emph{1) What is contribution?} Candidate answers include the share of a group's records, its gradients' alignment with the global update during training, its leave-one-out effect, and its Shapley value, and they disagree. A definition is needed that can be validated rather than merely computed.
+
+\emph{2) Order.} Our earlier simulations, and the comments they received, showed that attributions changed drastically with the order in which institutions trained or groups were credited. An estimate that depends on an arbitrary order is not a property of the data.
+
+\emph{3) Privacy and integrity.} Group-level measurements are computed from patient data at each hospital and must travel through the same secure channel as the model. Their privacy then rests on the secure aggregation, which in practice must survive dropouts and a dishonest server, and their integrity rests on hospitals reporting honestly.
+
+\paragraph*{Contributions} We make the following contributions.
+\begin{itemize}
+\item We define demographic-cohort contribution as the exact Shapley value of a cohort in a cooperative game whose value is the validation-loss reduction of a model federated on a coalition of cohorts, with the cohort's data share as null and their ratio (\emph{pull}) as the measure of over- or under-contribution (Section~\ref{sec:problem}). With four cohorts the game has 16 coalitions, so the value is exact and order-invariant by construction.
+\item We show on the full PTB-XL MI cohort with a CNN that order-dependent attributions are unusable (a cohort's credit moves between $-0.6\%$ and $99.1\%$ with the order alone) while Shapley is stable across seeds, that leave-one-out misses most of the value, and that younger women contribute no measurable loss reduction despite a 22\% data share. A size-matched control attributes this to their low MI prevalence (Section~\ref{sec:contrib}).
+\item We replace pairwise masking with Bonawitz et al.'s double-masking protocol~\cite{bonawitz2017secagg}, implemented with real X25519 key agreement~\cite{rfc7748} and Shamir sharing~\cite{shamir1979share}, and evaluate it against a malicious server and colluding hospitals. We map exactly which combinations of threshold $t$ and colluders $c$ expose a hospital's update under three server strategies, identify an isolation attack that double masking does not stop, and measure robustness to honest dropouts (Section~\ref{sec:security}).
+\item We show that in-protocol contribution reports and data poisoning create integrity failures specific to group-level attribution, and quantify institution-level differential privacy~\cite{mcmahan2018dpfedavg} as a mitigation (Sections~\ref{sec:integrity}--\ref{sec:dp}).
+\end{itemize}
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Contribution Estimation in Federated Learning}
+Data Shapley~\cite{ghorbani2019datashapley} values individual training points by their average marginal effect on a utility over all subsets, and is the unique attribution satisfying efficiency, symmetry, null-player and additivity~\cite{shapley1953}. Exact computation needs $2^N$ retrainings, so most work approximates it by Monte Carlo permutation sampling~\cite{ghorbani2019datashapley,jia2019efficient}. In FL, the players are usually participants: Song \emph{et al.}~\cite{song2019profit} reconstruct coalition models from stored updates, Wang \emph{et al.}~\cite{wang2020principled} compute per-round Shapley values, and GTG-Shapley~\cite{liu2022gtg} truncates and samples permutations guided by gradients. Leave-one-out and influence functions~\cite{koh2017influence} are cheaper but credit only what no other player can replace; semivalues such as Banzhaf~\cite{wang2023banzhaf} trade efficiency for robustness to noise. Fairness in FL has mostly been studied as performance parity across participants~\cite{li2020fair}. We know of no work that attributes a federated model's value to demographic groups that span participants, which is the setting of this paper.
+
+\subsection{Demographic Bias in Clinical and ECG Models}
+Clinical algorithms can encode access and diagnosis gaps as label bias~\cite{obermeyer2019dissecting}; chest X-ray classifiers under-diagnose already under-served groups~\cite{seyyed2021underdiagnosis}; ECG models have been audited for race and ethnicity effects~\cite{noseworthy2020bias}. Women's MI differs in presentation and is under-recognised~\cite{mehta2016womenami}. PTB-XL~\cite{wagner2020ptbxl,goldberger2000physionet} and its benchmarks~\cite{strodthoff2021benchmark} have made ECG deep learning reproducible, but contribution by demographic group has not been examined.
+
+\subsection{Secure Aggregation and Its Limits}
+Bonawitz \emph{et al.}~\cite{bonawitz2017secagg} introduced pairwise masks that cancel in the sum, Shamir shares of each client's key so the server can remove the masks of clients that drop out, and a second, \emph{self} mask whose seed is also secret-shared, so that recovering a dropped client's key never unmasks a client that actually sent its input. A consistency-check round guards against a server that shows clients different dropout sets. Later protocols reduce cost~\cite{bell2020secagg,so2021turbo}. Secure aggregation hides individual updates only if the server aggregates honestly: a server can isolate clients by manipulating the model it sends~\cite{pasquini2022eluding}, or disaggregate individual updates from many rounds of sums~\cite{lam2021disaggregation}. Leaked updates in turn reveal properties of the training data~\cite{melis2019leakage} or reconstruct inputs~\cite{zhu2019dlg}. Differential privacy (DP)~\cite{dwork2014foundations} bounds what any output reveals; DP-FedAvg~\cite{mcmahan2018dpfedavg,wei2020dpfl} clips and noises updates, and distributed noise can be combined with secure aggregation~\cite{truex2019hybrid,kairouz2021ddg}. Membership inference measures what a released model reveals about its training records~\cite{shokri2017membership,yeom2018privacy}. Poisoning and backdoors~\cite{bagdasaryan2020backdoor,fang2020poisoning} motivate robust aggregation~\cite{blanchard2017krum,pillutla2022rfa}, which secure aggregation makes harder to apply.
+
+\section{Problem Formulation}
+\label{sec:problem}
+
+\begin{table}[t]
+\centering
+\caption{Notation}
+\label{tab:notation}
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$\mathcal{K}=\{1,\dots,K\}$ & institutions (hospitals), $K=6$ \\
+$\mathcal{C}$ & cohorts \YM, \OM, \YF, \OF{} (sex $\times$ age $<$/$\geq 55$) \\
+$D_k^{c}$ & training records of cohort $c$ at institution $k$ \\
+$S\subseteq\mathcal{C}$ & coalition of cohorts \\
+$w_S^{(s)}$ & model federated on $\bigcup_k\bigcup_{c\in S} D_k^c$, seed $s$ \\
+$\vS(S)$ & value: validation-loss reduction of $w_S$ vs.\ $w_\emptyset$ \\
+$\phi_c$ & Shapley value of cohort $c$ \\
+$\rho_c$ & data share of cohort $c$ (null) \\
+$\pull_c$ & pull $=$ ($\phi_c/\sum_{c'}\phi_{c'}$)$/\rho_c$ \\
+$t$, $c$ & Shamir threshold; number of colluding institutions \\
+$z$ & DP noise multiplier \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Setting}
+$K$ institutions jointly train a binary MI classifier with FedAvg~\cite{mcmahan2017fedavg}. In round $r$ the server sends $w_r$; each institution $k$ trains locally on its $n_k$ records to obtain $w_r+\Delta_k$ and returns $n_k\Delta_k$ and $n_k$ through secure aggregation, and the server sets $w_{r+1}=w_r+\sum_k n_k\Delta_k/\sum_k n_k$. Every patient belongs to one cohort $c\in\mathcal{C}$ and one institution; cohorts span institutions in arbitrary proportions (Table~\ref{tab:notation}).
+
+\subsection{Cohort Contribution as a Cooperative Game}
+For a coalition $S\subseteq\mathcal{C}$, let every institution keep only its records from cohorts in $S$ and run the same federated protocol, with the same initialization, hyperparameters and number of rounds, to obtain $w_S^{(s)}$ for seed $s$. With $L_{\text{val}}$ the class-weighted binary cross-entropy on the pooled validation set (all cohorts), the value of $S$ is
+\begin{equation}
+\vS(S)=\frac{1}{|\mathcal{S}|}\sum_{s\in\mathcal{S}}\Big(L_{\text{val}}\big(w_\emptyset^{(s)}\big)-L_{\text{val}}\big(w_S^{(s)}\big)\Big),
+\label{eq:value}
+\end{equation}
+where $w_\emptyset$ is the untrained initialization and $\mathcal{S}$ a set of seeds. The contribution of cohort $c$ is its Shapley value
+\begin{equation}
+\phi_c=\sum_{S\subseteq\mathcal{C}\setminus\{c\}}\frac{|S|!\,(|\mathcal{C}|-|S|-1)!}{|\mathcal{C}|!}\big(\vS(S\cup\{c\})-\vS(S)\big).
+\label{eq:shapley}
+\end{equation}
+Equivalently, $\phi_c$ is the average, over all $|\mathcal{C}|!=24$ orders in which cohorts can be added, of the marginal gain $c$ brings when it joins. This identity is the reason we adopt it: any attribution that credits groups one at a time in a fixed order is one term of this average, and Shapley removes the order by averaging over all of them. Efficiency gives $\sum_c\phi_c=\vS(\mathcal{C})$, so shares $\phi_c/\vS(\mathcal{C})$ partition the model's value.
+
+\paragraph*{Null and pull} A cohort's data share $\rho_c=|D^c|/\sum_{c'}|D^{c'}|$ is what it would receive if every record were equally informative. The pull $\pull_c=(\phi_c/\vS(\mathcal{C}))/\rho_c$ is above 1 when a cohort teaches the model more than its size suggests and below 1 when less. Uncertainty is reported by bootstrapping seeds.
+
+\paragraph*{Utilities} Loss rewards calibrated confidence; AUROC rewards ranking. We report shares under pooled loss (primary), cohort-balanced loss (mean of per-cohort losses) and AUROC. A cross-contribution matrix computes \eqref{eq:shapley} with the value restricted to one beneficiary cohort's validation loss, revealing which groups' data help which groups.
+
+\paragraph*{Why exact Shapley is affordable here} Participant-level Shapley grows as $2^K$ and must be approximated. Demographic cohorts are few by design: four cohorts need 15 federated retrainings per seed, independent of the number of institutions. Each retraining is an ordinary federated run in which institutions filter their own records, so the computation can be carried out inside a deployed federation without exposing data.
+
+\subsection{Alternatives Scored Against the Definition}
+We compare (i) data share, (ii) a single-order attribution (marginal gains in one fixed order, the form taken by sequential or staggered crediting), (iii) leave-one-out $\vS(\mathcal{C})-\vS(\mathcal{C}\setminus\{c\})$, and (iv) the in-training gradient-alignment estimate in which each institution reports, per cohort, the clipped sum of $-\nabla L_i(w_r)\cdot\Delta_r$ over its records. Agreement with Shapley is measured by mean absolute share error and Kendall's $\tau$; agreement of rankings across orders or seeds by Kendall's $W$~\cite{kendall1939rankings}.
+
+\section{Secure Federated Protocol}
+\label{sec:protocol}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  hosp/.style={draw=ink2, rounded corners=2pt, minimum width=1.55cm, minimum height=0.95cm, align=center, fill=white},
+  box/.style={draw=ink2, rounded corners=2pt, align=center, fill=white, inner sep=4pt},
+  arr/.style={-{Stealth[length=2mm]}, ink2, thick},
+  lab/.style={font=\scriptsize, text=ink2, align=center}]
+% hospitals
+\node[hosp, fill=cYF!12] (h1) at (0,2.6) {H1\\\scriptsize women only};
+\node[hosp] (h2) at (0,1.3) {H2\\\scriptsize mixed};
+\node[lab] (hd) at (0,0.45) {$\vdots$};
+\node[hosp] (h6) at (0,-0.5) {H6\\\scriptsize mixed};
+% cohort strips
+\foreach \n/\a/\b/\c/\d in {h2/.24/.37/.17/.22, h6/.25/.35/.17/.23} {
+  \fill[cYM] ($(\n.south west)+(0.08,0.08)$) rectangle ++(1.39*\a,0.1);
+  \fill[cOM] ($(\n.south west)+(0.08+1.39*\a,0.08)$) rectangle ++(1.39*\b,0.1);
+  \fill[cYF] ($(\n.south west)+(0.08+1.39*\a+1.39*\b,0.08)$) rectangle ++(1.39*\c,0.1);
+  \fill[cOF] ($(\n.south west)+(0.08+1.39*\a+1.39*\b+1.39*\c,0.08)$) rectangle ++(1.39*\d,0.1);
+}
+\fill[cYF] ($(h1.south west)+(0.08,0.08)$) rectangle ++(1.39*.45,0.1);
+\fill[cOF] ($(h1.south west)+(0.08+1.39*.45,0.08)$) rectangle ++(1.39*.55,0.1);
+% local training
+\node[box, right=0.55cm of h2, minimum height=4.1cm, yshift=0.05cm, text width=2.25cm] (loc) {\textbf{Local step}\\[2pt]train $w_r$ one epoch\\$\to n_k\Delta_k$\\[4pt]per-cohort counts,\\measurements\\$+$ DP noise share};
+% secagg
+\node[box, right=0.6cm of loc, minimum height=3.6cm, text width=3.3cm, fill=cYM!6] (sa) {\textbf{Double-masked secure aggregation}\\[3pt]
+\parbox{3.2cm}{\raggedright\scriptsize
+0\; X25519 keys $s_k^{SK},s_k^{PK}$\\[1pt]
+1\; Shamir $t$-of-$K$ shares of $s_k^{SK}$ and self-mask seed $b_k$\\[1pt]
+2\; $y_k=x_k+\mathrm{PRG}(b_k)$\\\hspace*{1.6em}$+\sum_{j}\pm\mathrm{PRG}(s_{kj})$\\[1pt]
+3\; consistency check on survivors $U_3$\\[1pt]
+4\; unmask: shares of $b_j$ ($j\in U_3$) or $s_j^{SK}$ ($j\notin U_3$), never both}};
+% server
+\node[box, right=0.6cm of sa, minimum height=1.5cm, text width=2.0cm, yshift=0.95cm] (srv) {\textbf{Server}\\sees $\sum_{k\in U_3}x_k$ only\\$w_{r+1}$};
+\node[box, below=0.45cm of srv, text width=2.0cm] (rel) {\textbf{Released}\\data share, MI rate, sens./spec., $\varepsilon$};
+% contribution
+\node[box, right=0.55cm of srv, text width=2.65cm, minimum height=3.6cm, yshift=-0.95cm, fill=cOF!8] (shap) {\textbf{Cohort contribution}\\[2pt]retrain $w_S$ for all\\16 coalitions $S\subseteq\mathcal{C}$\\$\times$ seeds\\[3pt]$\phi_c$ (exact Shapley)\\pull $\pull_c=$ share$/\rho_c$\\[3pt]\scriptsize order-invariant};
+\draw[arr] (h1.east) -- (h1-|loc.west);
+\draw[arr] (h2.east) -- (loc.west|-h2);
+\draw[arr] (h6.east) -- (h6-|loc.west);
+\draw[arr] (loc) -- node[lab, above]{$x_k$} (sa);
+\draw[arr] (sa.east|-srv) -- node[lab, above]{$y_k$} (srv.west);
+\draw[arr] (sa.east|-rel) -- (rel.west);
+\draw[arr] (srv.east) -- (shap.west|-srv.east);
+\draw[arr, dashed] (srv.north) -- ++(0,0.35) -| node[lab, pos=0.25, above]{global model $w_{r+1}$} (loc.north);
+% attacks
+\node[lab, text=crit, below=0.12cm of sa] (atk) {A1 collusion \;$\cdot$\; A2 dropout lie,\\split view, isolation \;$\cdot$\; A3 leaked update};
+\node[lab, text=crit, below=0.12cm of loc] {A4 false report\\A5 poisoning};
+\node[lab, text=crit, below=0.12cm of shap] {A6 membership\\inference on $w$};
+\end{tikzpicture}
+\caption{System overview. Six hospitals (cohort mix shown as colored strips: \textcolor{cYM}{\YM}, \textcolor{cOM}{\OM}, \textcolor{cYF}{\YF}, \textcolor{cOF}{\OF}) send every value through double-masked secure aggregation; the server learns only sums over the surviving set $U_3$. Cohort contribution is the exact Shapley value over federated retrainings on all coalitions of cohorts. Red labels mark where the attacks of Section~\ref{sec:security} act.}
+\label{fig:system}
+\end{figure*}
+
+Fig.~\ref{fig:system} summarizes the system. Every value an institution sends, model updates and measurements alike, goes through the secure aggregation; values computed with access to all data exist only to validate the simulation.
+
+\subsection{Double-Masked Secure Aggregation}
+Each aggregation is one session of the protocol of Bonawitz \emph{et al.}~\cite{bonawitz2017secagg} with fresh keys. In round~0 institution $k$ draws an X25519 key pair $(s_k^{SK},s_k^{PK})$~\cite{rfc7748}. In round~1 it draws a self-mask seed $b_k$ and gives every institution one $t$-out-of-$K$ Shamir share~\cite{shamir1979share} of $s_k^{SK}$ and of $b_k$ over the prime field $\mathbb{F}_{2^{521}-1}$. In round~2 it encodes its input $x_k$ in fixed point modulo $2^{64}$ and sends
+\begin{equation}
+y_k = x_k+\mathrm{PRG}(b_k)+\sum_{j>k}\mathrm{PRG}(s_{kj})-\sum_{j<k}\mathrm{PRG}(s_{kj}),
+\end{equation}
+with $s_{kj}=H(\mathrm{DH}(s_k^{SK},s_j^{PK})\,\|\,\text{tag})$ and $H$ = SHA-256. Institutions that fail to send drop out; the rest form $U_3$. In round~3 the server announces $U_3$, every member signs it, and an honest institution aborts unless it sees at least $t$ signatures on the list it was shown. In round~4 each member returns its shares of $b_j$ for $j\in U_3$ and of $s_j^{SK}$ for $j\notin U_3$, and never both for the same $j$. The server rebuilds each secret by Lagrange interpolation from $t$ shares and obtains $\sum_{k\in U_3}x_k$ exactly. Rounds with $|U_3|<t$ abort, leaving the model unchanged. The default threshold is $t=\lfloor 2K/3\rfloor+1=\ThreshDefault$. Share delivery (encrypted under a second key agreement in~\cite{bonawitz2017secagg}) and signatures are simulated by direct delivery and by keyed MACs that only the signer can compute; the key agreement, secret sharing and reconstruction are real. The previous version of our system used pairwise masks only, with no dropout recovery.
+
+\subsection{Measurements and Differential Privacy}
+Before training, institutions send presence bits (a cohort is measured only if at least three institutions hold 30 or more of its records), $4\times 2$ cohort$\times$diagnosis counts and distances from the pooled mix; after training, per-cohort confusion counts. Each measurement is a distributed Gaussian mechanism: institution $k$ adds $\mathcal{N}(0,z^2\Delta^2/K)$ before masking, so only the sum carries noise $z\Delta$. With $z=5$ over the 33 releases of a run, Rényi accounting~\cite{mironov2017renyi} gives record-level $\varepsilon=\AoneEpsZero$ at $\delta=10^{-5}$. The model updates themselves carry no DP noise in the base protocol; Section~\ref{sec:dp} adds institution-level DP-FedAvg~\cite{mcmahan2018dpfedavg} as a mitigation.
+
+\subsection{Threat Model}
+\begin{table}[t]
+\centering
+\caption{Threat model and attacks}
+\label{tab:threats}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.6cm}p{2.25cm}p{4.9cm}@{}}
+\toprule
+& Adversary & Goal / method \\
+\midrule
+A1 & Server $+$ $c$ hospitals & Subtract colluders' inputs from the sum; optionally combined with isolation \\
+A2 & Malicious server (+$c$) & Abuse dropout recovery: \emph{dropout lie}, \emph{split view}, \emph{isolation} \\
+A3 & Server with one update & Infer the hospital's cohort and MI mix \\
+A4 & One hospital & Inflate a cohort's in-protocol contribution \\
+A5 & One hospital & Flip one cohort's labels (poisoning) \\
+A6 & Holder of $w$ & Membership inference, per cohort \\
+A7 & (mitigation) & Institution-level DP on updates \\
+A8 & (robustness) & Honest dropouts under double masking \\
+\bottomrule
+\end{tabular}
+\end{table}
+We consider a malicious server that controls all communication and may collude with up to $c$ institutions, which hand over their keys and shares; honest-but-faulty institutions that drop out; a single dishonest or poisoning institution; and any party that obtains the released model (Table~\ref{tab:threats}). The server's goal in A1--A3 is to learn one institution's update, the most sensitive message since it carries no DP noise and is sent with its record count $n_k$.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Data and Cohorts}
+We use PTB-XL v1.0.3~\cite{wagner2020ptbxl,goldberger2000physionet}, 12-lead 10-s ECGs at 100\,Hz. A record is MI if any MI statement has likelihood $\geq 50$, and normal if \textsc{norm} $\geq 50$ with no MI, ST/T, conduction or hypertrophy statement; others are excluded. Keeping each patient's first eligible ECG yields 11{,}908 patients (3{,}510 MI). Cohorts cross sex with age $<55$ / $\geq 55$. PTB-XL's stratified folds give training (folds 1--8, 9{,}500 patients), validation (fold 9) and test (fold 10, 1{,}183) splits. MI prevalence differs sharply by cohort: in training, \YM{} 1{,}830 (19\% MI), \OM{} 2{,}858 (50\%), \YF{} 2{,}113 (5\%), \OF{} 2{,}699 (34\%). Younger women have 99 MI cases in training.
+
+\subsection{Federation Design}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_hospitals}
+\caption{Training records per simulated hospital by cohort, with MI prevalence. Hospital~1 treats only women; hospitals 2--6 are random mixes. Total-variation distance from the pooled cohort$\times$diagnosis mix: 0.49 for H1, 0.08--0.13 for H2--H6.}
+\label{fig:hospitals}
+\end{figure}
+Patients are assigned to six hospitals uniformly at random, except that hospital~1 receives a random third of the women and no men (Fig.~\ref{fig:hospitals}). This reproduces a realistic network with one specialised institution, the case in which earlier designs suggested that training order matters most. Hospital~4 is the most evenly mixed and serves as a reference.
+
+\subsection{Model and Training}
+The local model is a 1-D residual CNN~\cite{he2016resnet} with GroupNorm~\cite{wu2018groupnorm} (stem convolution and four residual blocks, widths 32--128, $\approx$310k parameters, global average pooling, one logit). GroupNorm avoids per-institution batch statistics, which degrade FedAvg under non-IID data~\cite{hsieh2020noniid}. Each round, every hospital trains one local epoch with AdamW~\cite{loshchilov2019adamw} (learning rate $10^{-3}$, weight decay $10^{-4}$, batch 32); FedAvg runs 30 rounds. The loss is binary cross-entropy with MI weighted by the pooled normal-to-MI ratio, computed from the securely aggregated counts. Contribution uses five seeds (0--4), i.e.\ 75 federated trainings for the 15 non-empty coalitions; the training-order study uses two seeds; attacks use seed 0. Experiments ran on an Apple M4 (PyTorch, MPS). Code, configuration and all result tables are public.
+
+\section{Results: Cohort Contribution}
+\label{sec:contrib}
+
+\subsection{Who Teaches the Model}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_contribution}
+\caption{Cohort contribution in the federation (CNN, five seeds). Shapley share on validation loss with 95\% bootstrap CI over seeds, against the data-share null and the Shapley share under AUROC.}
+\label{fig:contribution}
+\end{figure}
+The federated CNN reaches a test AUROC of 0.975 (per cohort: \YM{} 0.986, \OM{} 0.979, \YF{} 0.926, \OF{} 0.960). Fig.~\ref{fig:contribution} shows each cohort's contribution. Older men, older women and younger men all pull above their size, with shares 38.6\% (95\% CI $[35.6, 41.0]$), 38.1\% $[35.9, 40.5]$ and 26.1\% $[22.7, 29.3]$ and pulls 1.28, 1.34 and 1.35. Younger women, 22.2\% of the training data, receive $-2.7\%$ $[-9.5, 5.3]$: no measurable reduction of validation loss (pull $-0.12$, $[-0.42, 0.24]$). Under AUROC the picture changes: \YF{} receive 23.2\%, close to their data share, and every cohort lies between 23\% and 26\%. Younger women's records therefore help the model \emph{rank} patients but not become \emph{confident}; the full model's sensitivity in \YF{} is 65.0\% against 88.5\% in \OM{} at similar specificity (98.2\% vs.\ 95.0\%).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\columnwidth]{fig_cross}
+\caption{Cross-contribution: Shapley value (loss units) of each cohort's training data (rows) on each cohort's validation loss (columns).}
+\label{fig:cross}
+\end{figure}
+The cross-contribution matrix (Fig.~\ref{fig:cross}) locates the effect. Younger women's data reduce the loss of younger women ($+0.097$) and younger men ($+0.099$) but \emph{increase} that of older men ($-0.110$) and older women ($-0.107$). Their records, 95\% normal, pull the model towards predicting ``normal'', which helps the two low-prevalence young cohorts and hurts the two high-prevalence old ones; in the pooled loss the two effects cancel. Removing \YF{} from training lowers \YF{} test AUROC from 0.926 to 0.915, so the group is not useless to itself.
+
+\paragraph*{Is it who they are, or how many MI cases they have?}
+In a size-matched control on an earlier balanced design (3 seeds), every cohort was cut to \YF's 779 training records at 13\% MI. Younger women's share rose from $-1.8\%$ $[-9.2, 3.2]$ with natural prevalence to 20.0\% $[6.1, 32.8]$ (pull 0.80, $[0.24, 1.31]$), statistically indistinguishable from parity. Most of the deficit is therefore explained by the scarcity of MI cases among younger women, not by their ECGs being intrinsically less informative. The wide interval of the control also shows that 779 records per cohort is near the limit of what five-seed Shapley can resolve.
+
+\subsection{Training Order}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_order}
+\caption{Credit as a function of order. Grey bars: range of a cohort's share across all 24 orders in which cohorts can be credited (same trained models). Markers: mean share when credited first and last; diamonds: Shapley with 95\% CI over seeds.}
+\label{fig:order}
+\end{figure}
+Fig.~\ref{fig:order} shows why an order-dependent attribution cannot serve as a definition. Using the \emph{same} 75 trained models, crediting cohorts one at a time gives older women anywhere between 2.1\% and 99.1\%, older men 2.3\%--98.1\% and younger men $-0.6\%$--78.5\%; a cohort credited first receives 75--96\% of the value and one credited last 0--7\%. The standard deviation over orders is 35.5--41.3 points for these three cohorts, against 2.6--3.7 points for Shapley over seeds, and the ranking agreement across orders is Kendall's $W=0.51$ against $0.90$ across seeds. The worst single order is 30.6 points from Shapley on average. Younger women are the exception: near zero in every order, because they add almost nothing whenever they join.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_institution_order}
+\caption{Institution order. Per-cohort test AUROC when hospitals train sequentially, by which hospital trains last in each round (two seeds). Parallel FedAvg is order-free (0.976 in every order).}
+\label{fig:instorder}
+\end{figure}
+A second order exists: the order in which \emph{institutions} train. Parallel FedAvg is invariant to it (test AUROC 0.976 in every order). Under sequential training, overall AUROC varies only between 0.970 and 0.977, but \YF{} AUROC ranges from 0.921 to 0.954 depending on which hospital trains last (Fig.~\ref{fig:instorder}); it is highest when the women-only hospital~1 trains last. The in-training gradient-alignment estimate inherits this sensitivity: its cohort ranking agrees across institution orders with $W=0.44$ (sequential) and $0.41$ (staggered joining), and \YF's share swings between $-20.5\%$ and $55.9\%$. Institution order is therefore a property of the training schedule, not of the data, and should be removed by parallel aggregation; group order is a property of the attribution, and is removed by Shapley.
+
+\subsection{Leave-One-Out and Other Estimators}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_loo}
+\caption{Shapley vs.\ leave-one-out shares on validation loss (same models), with 95\% CI over seeds for leave-one-out.}
+\label{fig:loo}
+\end{figure}
+Leave-one-out uses only five of the 16 models, but credits each cohort only with what no other cohort can replace. Because the four cohorts share most of what they teach, the leave-one-out values add up to only 12\% of $\vS(\mathcal{C})$; younger men receive $-5.2\%$ although their Shapley share is 26.1\%, and the seed standard deviation is 35--76 points (Fig.~\ref{fig:loo}). Against the Shapley reference, data share errs by 12.5 points on average (Kendall $\tau=0.67$), leave-one-out by 18.2 points ($\tau=0.67$), and the worst single order by 30.6 points.
+
+\begin{table}[t]
+\centering
+\caption{Shapley values (loss units) at three scopes}
+\label{tab:scopes}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Scope & \YM & \OM & \YF & \OF & $W_{\text{orders}}$ \\
+\midrule
+Federation (6 hospitals) & 0.203 & 0.300 & $-0.021$ & 0.296 & 0.51 \\
+Hospital 1 alone (women) & -- & -- & $-1.143$ & 1.478 & 1.00 \\
+Hospital 4 alone (mixed) & 0.047 & 0.372 & $-0.426$ & 0.267 & 0.44 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Contribution Inside One Hospital}
+Table~\ref{tab:scopes} repeats the analysis inside single hospitals trained alone and evaluated on the pooled validation set. In the women-only hospital, older women carry the entire value (1.48 loss units) and younger women subtract from it ($-1.14$); with only two cohorts and one dominant, every order ranks them the same ($W=1.00$). In the evenly mixed hospital~4, the ranking across orders agrees only at $W=0.44$ and across seeds at $W=0.39$: with $\approx$1{,}600 records the coalition models are too noisy for stable shares, and $\vS(\mathcal{C})=0.26$ is small enough that shares exceed $\pm100\%$. The federation is therefore the scale at which cohort contribution is measurable here, which is itself an argument for federating.
+
+\section{Results: Security of the Secure Aggregation}
+\label{sec:security}
+All attacks below run against the double-masking implementation with the trained models' real updates (\AttackBackend{} model, seed~0).
+
+\subsection{Abusing Dropout Recovery (A2)}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{fig_a2_matrix}
+\caption{What a malicious server learns about victim hospital~1, by masking scheme, Shamir threshold $t$ and number of colluding hospitals $c$ ($K=6$). \textcolor{crit}{read}: the victim's update in the clear. $\Sigma m$: the smallest sum of $m$ honest updates the server can force by isolation. --: nothing. Every cell is verified numerically by reconstructing the update from real shares and keys.}
+\label{fig:a2}
+\end{figure*}
+Fig.~\ref{fig:a2} maps three server strategies. In the \emph{dropout lie}, the server receives the victim's masked input and then tells everyone else that the victim dropped, collecting shares of its key. Under pairwise masking this removes all of the victim's masks: the update is read in every configuration, with no collusion at all. Double masking stops it: the self-mask seed $b$ of a ``dropped'' institution is never released, so the attack succeeds only when the colluders alone hold $t$ shares of $b$ ($c\geq t$).
+
+In a \emph{split view}, the server tells some honest institutions that the victim dropped (to collect its key) and the others that it survived (to collect $b$). With $h$ honest institutions including the victim, this needs $t$ shares of each secret, which our exhaustive search over all splits confirms is possible exactly when $K+c\geq 2t$. At the default $t=5$ it requires four of the five other hospitals to collude; at $t\leq 3$ it succeeds with none. In our model the consistency check never changed an outcome: every honest institution that releases shares also signs exactly the list it was shown, so the signatures a split view must gather coincide with the shares it must collect anyway, and the protection comes from $t>(K+c)/2$.
+
+The third strategy, \emph{isolation}, is not prevented by masking at all. The server ignores the inputs of honest institutions and declares them dropped, so that $U_3$ contains only the victim, the colluders and as few honest institutions as the threshold forces. The protocol then honestly returns the sum over $U_3$, from which colluders subtract their own inputs. The server thus learns a sum of $\max(1,t-c)$ honest updates, and the victim's update alone once $c\geq t-1$, under pairwise and double masking alike. Fig.~\ref{fig:a1} shows the consequence: with no colluders, the federation's aggregate already has cosine \AoneCosZero{} with the victim's first-round update, because all hospitals start from the same model; isolation raises it to \AoneIsoCosThree{} with three colluders, and to 1 (exposure) with four, one fewer than plain collusion needs. Honest dropout recovery reproduced the survivors' exact sum at every threshold.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_a1_collusion}
+\caption{A1 with and without isolation: cosine similarity between the victim's update and what the server learns, by number of colluders ($t=\ThreshDefault$).}
+\label{fig:a1}
+\end{figure}
+
+\subsection{Honest Dropouts (A8)}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_a8_dropout}
+\caption{Robustness to honest dropouts: share of FedAvg rounds aborted (fewer than $t$ survivors) and final test AUROC, by dropout probability per hospital and round.}
+\label{fig:a8}
+\end{figure}
+Double masking exists to survive dropouts, and a higher threshold buys security at the price of availability. With each hospital missing each round independently with probability $p$, $t=4$ aborted \AeightFourOneAb, \AeightFourTwoAb{} and \AeightFourThreeAb{} of 30 rounds at $p=0.1, 0.2, 0.3$, and $t=5$ aborted \AeightFiveOneAb, \AeightFiveTwoAb{} and \AeightFiveThreeAb{} (Fig.~\ref{fig:a8}). Final test AUROC moved from \AeightAucZero{} without dropouts to \AeightFiveThreeAuc{} at $t=5$, $p=0.3$. The cryptography added \AeightSecPerRound\,s per round in pure Python and about \AeightKB\,kB of key material and shares per hospital, negligible next to local training.
+
+\subsection{What a Leaked Update Reveals (A3)}
+\begin{table}[t]
+\centering
+\caption{A3: cohort mix (\YM/\OM/\YF/\OF) and MI rate inferred from one leaked first-round update. TVD$_0$: error of guessing the pooled mix.}
+\label{tab:a3}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\input{figures/tab_a3.tex}
+\end{table}
+Should a single update leak (Fig.~\ref{fig:a2}), what does it reveal? The record count $n_k$ travels with it in the clear, exactly. To infer the hospital's demographic mix, the server matches the update against shadow updates computed on public data, one per cohort$\times$diagnosis cell, by non-negative least squares. Table~\ref{tab:a3} reports the result. Averaged over hospitals, the inferred cohort mix has TVD \AthreeTvdAtt{} against \AthreeTvdGuess{} for simply guessing the pooled mix, and the inferred MI rate errs by \AthreeMiErr{} against \AthreeMiErrGuess{} for guessing the pooled rate. In this design, where five of six hospitals are near the pooled mix and all start from the same model, a first-round update does not reveal the demographic mix better than a prior guess; the leak that matters is the update itself, which is what reconstruction attacks~\cite{zhu2019dlg} and property inference~\cite{melis2019leakage} operate on.
+
+\subsection{Membership Inference (A6)}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_a6_membership}
+\caption{Loss-threshold membership inference~\cite{yeom2018privacy} on the released global model, per group (members/non-members in parentheses).}
+\label{fig:a6}
+\end{figure}
+The released model is attacked without any access to the protocol. A loss-threshold attack~\cite{yeom2018privacy} reaches AUROC \AsixAll{} overall (advantage \AsixAdvAll), \AsixMI{} on MI patients and \AsixYFMI{} on younger women with MI (Fig.~\ref{fig:a6}). Younger women with MI are the smallest group and the one a model is most likely to memorize, but with 99 members and only 12 non-members in the test fold their estimate (advantage \AsixAdvYFMI) is too noisy to separate from chance; secure aggregation, which protects messages, offers no protection here.
+
+\section{Results: Integrity of Group-Level Attribution}
+\label{sec:integrity}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_a4_a5}
+\caption{(a) A4: hospital~5 misreports its in-protocol (gradient-alignment) contribution for younger women. (b) A5: hospital~4 flips 50\% of its older men's labels; the contribution measured for each cohort.}
+\label{fig:a4}
+\end{figure*}
+Secure aggregation hides who sent what, so the server cannot check in-protocol contribution reports. In A4, hospital~5 reports that each of its younger-women records contributed the clip bound, the largest value an honest record can produce. No range check or proof of bounded input can flag it, yet \YF's share rises from \AfourHonest{} to \AfourInRange{} (Fig.~\ref{fig:a4}a); scaling its true values by 5 gives \AfourScale. This is a decisive argument against using in-training estimates as the reported contribution: the retraining-based Shapley value is computed from models, not from reports, and a lie must survive 15 retrainings to move it.
+
+In A5, hospital~4 flips half of its older men's labels. The overall test AUROC barely changes (\AfiveAucHonest{} to \AfiveAucPoison), but the contribution attributed to older men falls from \AfiveOMHonest{} to \AfiveOMPoison{} (Fig.~\ref{fig:a4}b). Because contribution is reported per demographic group, the damage done by one institution is charged to a group of patients that did nothing wrong. Group-level attribution must therefore be paired with per-institution anomaly checks, which secure aggregation makes harder.
+
+\section{Mitigation: Institution-Level Differential Privacy}
+\label{sec:dp}
+\begin{table}[t]
+\centering
+\caption{A7: institution-level DP on updates (clip $C=\AsevenClip$, 30 rounds, $\delta=10^{-5}$)}
+\label{tab:a7}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\input{figures/tab_a7.tex}
+\end{table}
+Since no secure aggregation stops isolation with enough colluders, the updates themselves need protection. We clip each update to $L_2$ norm $C$ (the median first-round norm), weight institutions equally so that $n_k$ is no longer sent, and add distributed Gaussian noise of total scale $zC$, giving institution-level DP~\cite{mcmahan2018dpfedavg}. Table~\ref{tab:a7} reports the trade-off. At $z=1$ ($\varepsilon=41$ over 30 rounds), test AUROC is \AsevenOneAuc{} against \AsevenZeroAuc{} without noise and \YF{} AUROC \AsevenOneYF; the noise moves the leaked-update inference further from the truth (TVD \AsevenZeroTvd{} without noise, \AsevenOneTvd{} at $z=1$, \AsevenTwoTvd{} at $z=2$, where test AUROC is \AsevenTwoAuc). Even these large $\varepsilon$ values cost accuracy, and \YF{} AUROC falls faster than the overall AUROC: with six institutions, meaningful institution-level guarantees are expensive, and the cost falls first on the smallest cohort.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph*{What the measurement means} Cohort Shapley answers ``how much did the model learn from this group's data'', not ``how well does the model serve this group''. The two can diverge: younger women are served with AUROC 0.926 while contributing no measurable loss reduction. Reporting both, together with per-cohort sensitivity, is what makes the number actionable. The size-matched control suggests the remedy is more MI cases from younger women, not more younger women.
+
+\paragraph*{Order} Two orders confounded our earlier results. Institution order is a training-schedule effect that parallel FedAvg removes. Group order is an attribution effect that any one-at-a-time crediting reintroduces, and that Shapley removes by averaging over all orders; with few groups this costs only 15 retrainings per seed.
+
+\paragraph*{Security} Double masking is necessary: under pairwise masking with dropout recovery, the dropout lie reads any hospital's update with no collusion. It is not sufficient: isolation turns the threshold $t$ into the only guarantee, and with six hospitals and $t=\ThreshDefault$ four colluders suffice. Deployments with few institutions should choose $t$ by $K+c<2t$ for the coalition size they must tolerate, accept the corresponding loss of availability (Fig.~\ref{fig:a8}), and add DP to the updates, since an exposed update is the input to reconstruction and property-inference attacks and carries the hospital's size in the clear.
+
+\paragraph*{Limitations} Institutions are simulated from one dataset with one partition seed; real hospitals differ in devices, labelling and populations. Age is split at a single threshold and sex is binary as recorded in PTB-XL. Attacks use one seed, and the contribution study five; the size-matched control comes from an earlier, smaller design. Signatures and share encryption are simulated. The gradient-alignment estimator is evaluated only as an attack surface, not tuned.
+
+\section{Conclusion}
+We defined demographic contribution in federated learning as the exact Shapley value over coalitions of patient cohorts, with data share as the null, and showed on MI detection that this definition removes the training-order artefacts that make single-order and in-training attributions unusable. Younger women, 22\% of the data, contribute no measurable loss reduction because they have few MI cases, a finding invisible to participant-level contribution. Moving the federation to double-masked secure aggregation closes the dropout-lie attack and makes dropouts survivable, but isolation, false in-protocol reports and group-blaming poisoning remain, and require thresholds chosen for the collusion to be tolerated, retraining-based attribution, and differential privacy on the updates.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}
