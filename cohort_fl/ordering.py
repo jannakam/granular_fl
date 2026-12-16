@@ -20,8 +20,7 @@ through on_round, and is used unchanged to retrain coalitions for Shapley.
 from dataclasses import replace
 import numpy as np
 
-from .protocol import fedavg_round
-from .secagg import SecureAggregator
+from .protocol import fedavg_round, make_aggregator
 
 MODES = ("fedavg", "sequential", "staggered")
 
@@ -29,7 +28,7 @@ MODES = ("fedavg", "sequential", "staggered")
 def train_ordered(cfg, train_sets, backend, seed, mode, order, w0, join_every=None, on_round=None):
     c = replace(cfg, seed=seed)
     ids = sorted(train_sets)
-    sa = SecureAggregator(ids, seed=seed + 1)
+    sa = make_aggregator(c, ids)
     K = len(ids)
     join_every = join_every or max(1, cfg.rounds // (2 * K))     # all joined by mid-training
     empty = {k: {f: v[:0] for f, v in train_sets[k].items()} for k in ids}

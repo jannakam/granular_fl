@@ -9,10 +9,10 @@ Threat model (who is the bad actor):
      c = K - 1 it reads the victim's update exactly. Colluders also know their
      own share of the distributed DP noise, so the noise left on the honest
      institutions' total shrinks by sqrt((K - c) / K).
-  A2 Server lying about dropouts (needs dropout recovery, secagg_dropout.py).
-     Pairwise-only masking: the victim's update is read in the clear with no
-     collusion at all. Double masking: blocked, unless the server splits its
-     view and h + 2c >= 2t.
+  A2 Server abusing dropout recovery (secagg_dropout.py), against the double-
+     masking protocol now on main and, for comparison, pairwise-only masking:
+     dropout lie, split view, and isolation (pretend every honest institution
+     but the victim dropped). Real Shamir shares and X25519 keys.
   A3 What a leaked update reveals: the institution's demographic and MI mix,
      inferred from one FedAvg update by matching it with 'shadow' updates the
      server computes on public data, one per cohort x diagnosis cell.
@@ -32,6 +32,10 @@ Threat model (who is the bad actor):
      noise to the updates (DP-FedAvg, McMahan et al. 2018), with equal weights
      so n_k is not sent. Re-runs A3 (on the leaked, now noisy update) and A6,
      and reports what it costs in test AUROC.
+  A8 Honest dropouts: the reason double masking exists. Institutions miss
+     FedAvg rounds at random; the protocol must still return the survivors'
+     exact sum, or abort when fewer than t remain. Reports model quality,
+     aborted rounds and the time the cryptography adds.
 """
 import numpy as np
 from scipy.optimize import nnls
@@ -41,7 +45,7 @@ from .data import pooled
 from .metrics import auroc
 from .privacy import Accountant
 from .protocol import Institution
-from .secagg_dropout import DropoutSecAgg
+from .secagg_dropout import attack, honest_dropout_ok
 
 CELLS = [(z, y) for z in range(N_COHORTS) for y in (0, 1)]
 
@@ -56,6 +60,10 @@ def local_update(cfg, clients, backend, k, w, t=0):
 def cosine(a, b):
     a, b = np.ravel(a), np.ravel(b)
     return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-30))
+
+
+def t_default(n):
+    return min(n, (2 * n) // 3 + 1)
 
 
 # ------------------------------------------------------------------ A1 collusion
@@ -73,7 +81,11 @@ def collusion(cfg, clients, backend, w, victim, noise, n_releases, delta=1e-5):
         acc = Accountant()
         for i in range(n_releases):
             acc.add(str(i), z_eff)
+        iso = attack(ids, victim, {k: np.ravel(upd[k]) for k in ids}, "isolation",
+                     t_default(K), col) if c < K - 1 else {"honest_in_sum": 1, "read": True, "group": [victim]}
         rows.append({"colluders": c, "honest_left": len(honest),
+                     "isolation_honest_in_sum": iso["honest_in_sum"], "isolation_victim_exposed": iso["read"],
+                     "isolation_cosine_with_victim_update": cosine(sum(upd[k] for k in iso["group"]), upd[victim]),
                      "cosine_with_victim_update": cosine(learned, upd[victim]),
                      "victim_exposed": len(honest) == 1,
                      "measurement_noise_multiplier": z_eff,
@@ -81,27 +93,27 @@ def collusion(cfg, clients, backend, w, victim, noise, n_releases, delta=1e-5):
     return rows
 
 
-# ------------------------------------------------------------------ A2 dropout lie
-def dropout_table(ids, victim, vec, tag="update/0"):
+# ------------------------------------------------------------------ A2 dropout recovery abuse
+STRATEGIES = ("dropout_lie", "split_view", "isolation")
+MASKINGS = (("pairwise only", False, False), ("double, no consistency check", True, False),
+            ("double", True, True))
+
+
+def dropout_table(ids, victim, vec, thresholds=None, max_colluders=4):
+    n = len(ids)
+    thresholds = thresholds or [2, n // 2, n // 2 + 1, (2 * n) // 3 + 1]
+    thresholds = sorted(set(min(max(t, 2), n) for t in thresholds))
     rows = []
-    for double in (False, True):
-        for t in sorted({2, len(ids) // 2 + 1, len(ids) - 1}):
-            for c in (0, 1, 2):
-                for split in ((False, True) if double else (False,)):
-                    col = [u for u in ids if u != victim][:c]
-                    sa = DropoutSecAgg(ids, seed=1, double_mask=double, threshold=t, colluders=col)
-                    masked = {u: sa.mask(u, vec[u], tag) for u in ids}
-                    x, got = sa.dropout_lie(masked, victim, tag, split_view=split)
-                    err = float(np.max(np.abs(x - np.ravel(vec[victim])))) if x is not None else None
-                    rows.append({"masking": "double" if double else "pairwise only", "threshold_t": t,
-                                 "colluders": c, "split_view": split,
-                                 "victim_update_recovered": x is not None and err < 1e-5,
-                                 "max_abs_error": err, **got})
-    # the honest path still works
-    sa = DropoutSecAgg(ids, seed=1, double_mask=True)
-    masked = {u: sa.mask(u, vec[u], "honest") for u in ids}
-    total = sa.aggregate({u: m for u, m in masked.items() if u != ids[-1]}, "honest", dropped=[ids[-1]])
-    honest_ok = bool(np.allclose(total, sum(np.ravel(vec[u]) for u in ids[:-1]), atol=1e-5))
+    for name, double, check in MASKINGS:
+        for t in thresholds:
+            for c in range(max_colluders + 1):
+                col = [u for u in ids if u != victim][:c]
+                for strat in STRATEGIES:
+                    r = attack(ids, victim, vec, strat, t, col, double, check)
+                    rows.append({"masking": name, "threshold_t": t, "colluders": c, "strategy": strat,
+                                 "victim_update_recovered": r["read"], "honest_in_sum": r["honest_in_sum"],
+                                 "pair_seeds": r["got_pair_seeds"], "self_mask": r["got_self_mask"]})
+    honest_ok = all(honest_dropout_ok(ids, vec, t, ids[n - (n - t):]) for t in thresholds)
     return rows, honest_ok
 
 
@@ -220,3 +232,38 @@ def update_dp_epsilon(z, rounds, delta=1e-5):
     for t in range(rounds):
         acc.add(str(t), z)
     return acc.epsilon(delta) if z > 0 else float("inf")
+
+
+# ------------------------------------------------------------------ A8 honest dropouts
+def dropout_robustness(cfg, clients, backend, seed, rates=(0.0, 0.1, 0.2, 0.3), thresholds=(4, 5)):
+    """FedAvg under the double-masking protocol with institutions dropping out
+    at random after key sharing. Per (t, rate): test AUROC, rounds aborted
+    (fewer than t survivors), mean survivors, and the protocol's own time."""
+    import time
+    from dataclasses import replace
+    from .contribution import init_model
+    from .protocol import fedavg_round, make_aggregator, oracle_eval
+    from .secagg import message_bytes
+    ids = sorted(clients)
+    ts = {k: clients[k]["train"] for k in ids}
+    test = pooled(clients, "test")
+    rows = []
+    for t in thresholds:
+        for p in rates:
+            c = replace(cfg, seed=seed, dropout=p, secagg_threshold=t)
+            sa = make_aggregator(c, ids)
+            w = init_model(backend, clients, seed)
+            t0 = time.time()
+            for r in range(cfg.rounds):
+                w = w + fedavg_round(w, r, ts, backend, c, sa)
+            wall = time.time() - t0
+            ev = oracle_eval(backend, w, test)
+            surv = [s for _, _, s in sa.log]
+            rows.append({"threshold_t": t, "dropout": p, "test_auroc": ev["auroc"],
+                         "cohort_test_auroc": {z: ev["cohorts"][z]["auroc"] for z in COHORTS},
+                         "rounds_aborted": sa.stats["aborted"], "rounds": cfg.rounds,
+                         "mean_survivors": float(np.mean(surv)) if surv else 0.0,
+                         "secagg_seconds_per_round": sa.stats["seconds"] / cfg.rounds,
+                         "wall_seconds_per_round": wall / cfg.rounds,
+                         "bytes_per_institution_per_round": message_bytes(int(w.size) + 1, len(ids))})
+    return rows

@@ -48,8 +48,7 @@ from scipy.stats import kendalltau
 from .cohorts import COHORTS, N_COHORTS
 from .data import pooled, restrict
 from .metrics import auroc
-from .protocol import fedavg_round
-from .secagg import SecureAggregator
+from .protocol import fedavg_round, make_aggregator
 
 ALL = tuple(range(N_COHORTS))
 COALITIONS = [S for r in range(N_COHORTS + 1) for S in combinations(ALL, r)]
@@ -73,7 +72,7 @@ def train_fedavg(cfg, train_sets, backend, seed, w=None, rounds=None, on_round=N
     """FedAvg under secure aggregation (the protocol's own round). Returns final w."""
     c = replace(cfg, seed=seed)
     ids = sorted(train_sets)
-    sa = SecureAggregator(ids, seed=seed + 1)
+    sa = make_aggregator(c, ids)
     if w is None:
         w = init_model(backend, {k: {"train": v} for k, v in train_sets.items()}, seed)
     for t in range(cfg.rounds if rounds is None else rounds):
