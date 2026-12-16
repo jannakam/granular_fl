@@ -25,8 +25,7 @@ from scipy.stats import kendalltau
 from .cohorts import COHORTS, N_COHORTS
 from .data import pooled, restrict
 from .metrics import auroc
-from .protocol import fedavg_round
-from .secagg import SecureAggregator
+from .protocol import fedavg_round, make_aggregator
 
 ALL = tuple(range(N_COHORTS))
 COALITIONS = [S for r in range(N_COHORTS + 1) for S in combinations(ALL, r)]
@@ -43,7 +42,7 @@ def _evaluate(backend, w, val):
 def coalition_values(cfg, clients, backend, pos_weight, w_full=None, verify_full=False, log=print):
     backend.pos_weight = pos_weight
     ids = sorted(clients)
-    sa = SecureAggregator(ids, seed=cfg.seed + 1)
+    sa = make_aggregator(cfg, ids)
     first = clients[ids[0]]["train"]["X"]
     w0 = backend.init(cfg.seed, first.reshape(len(first), -1).shape[1])
     val = pooled(clients, "val")

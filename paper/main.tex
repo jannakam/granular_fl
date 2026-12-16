@@ -1,0 +1,381 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric,backgrounds}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{figures/}}
+\input{figures/results.tex}
+
+\definecolor{cYM}{HTML}{257DE0}
+\definecolor{cOM}{HTML}{F47230}
+\definecolor{cYF}{HTML}{00B894}
+\definecolor{cOF}{HTML}{F2A600}
+\definecolor{ink2}{HTML}{666666}
+\definecolor{crit}{HTML}{DC3C3D}
+\newcommand{\YM}{YM}
+\newcommand{\OM}{OM}
+\newcommand{\YF}{YF}
+\newcommand{\OF}{OF}
+\newcommand{\vS}{v}
+\newcommand{\pull}{\pi}
+
+\begin{document}
+
+\title{Which Patients Does a Federated Model Learn From? Measuring the Contribution of Demographic Groups in Secure Federated Learning for Heart Attack Detection}
+
+\author{Janna~Kalmuqaisib%
+\thanks{Manuscript prepared December 2026. Code and results: \url{https://github.com/jannakam/granular_fl}.}}
+
+\markboth{Manuscript draft, December~2026}{Kalmuqaisib: Demographic Contribution in Secure Federated Learning}
+
+\maketitle
+
+\begin{abstract}
+In \emph{federated learning}, hospitals train a shared AI model without sharing patient records: each trains the model on its own patients and sends back only model updates. \emph{Contribution estimation} asks how much each source of data improved that model. It is usually asked about hospitals; we ask it about \emph{groups of patients}, because a model can hold plenty of data from a group yet learn little from it. We study detection of \emph{myocardial infarction} (MI, a heart attack) from electrocardiograms (ECGs) for younger and older men and women. These groups differ in how often MI occurs (\emph{label skew}) and are spread unevenly across hospitals (\emph{demographic skew}). We measure each group's contribution with the Shapley value, retraining the model on every combination of groups and averaging each group's improvement; with four groups this is exact and does not depend on the order in which groups are added. On 11{,}908 PTB-XL patients spread over six simulated hospitals, crediting groups in a fixed order gave one group anywhere from 0\% to 99\% of the credit, while the Shapley value stayed stable. Younger women are 22\% of the data yet contribute almost nothing to the model's confidence, mainly because only 5\% of them had an MI. Every message is protected by \emph{secure aggregation}, which lets the server see only the sum of the updates. Its ``double-masking'' form stops a server that lies about dropouts, but a server helped by enough dishonest hospitals can still isolate one hospital's update. A single dishonest hospital can also distort a group's measured contribution.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Federated learning, contribution estimation, Shapley value, secure aggregation, differential privacy, fairness, electrocardiogram, myocardial infarction.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{M}{edical} AI models need large and varied training data, but patient records are sensitive and usually cannot be moved out of the hospital that collected them. Federated learning (FL) offers a way around this: hospitals train one shared model together without pooling their records~\cite{mcmahan2017fedavg,rieke2020future,sheller2020federated}. Once several hospitals share a model, it is natural to ask how much each of them helped. Most research answers this per hospital~\cite{song2019profit,wang2020principled,liu2022gtg}, for example to reward hospitals fairly.
+
+For fairness in healthcare, a different question matters more: \emph{which patients did the model actually learn from?} Medical AI often works less well for groups that are under-represented or under-diagnosed in its training data~\cite{obermeyer2019dissecting,seyyed2021underdiagnosis,rajkomar2018fairness}. Heart attacks are a clear example. Women, and younger women in particular, have heart attacks less often than men and often with less typical symptoms, and they are more likely to be missed~\cite{mehta2016womenami}. A federated heart attack detector can therefore receive many ECGs from younger women and still learn very little from them. Measuring contribution per hospital cannot reveal this, because a hospital's score mixes all of its patients together.
+
+In this paper we measure how much each \emph{demographic group} of patients contributes to a federated model. Doing this well raises three practical problems.
+
+\begin{enumerate}
+\item \emph{What exactly should ``contribution'' mean?} Several reasonable answers exist (the group's share of the data, how much the model gets worse without the group, and others), and they do not agree.
+\item \emph{Order.} In our earlier experiments the measured contributions changed a great deal depending on the order in which hospitals trained or groups were credited. A measure that depends on an arbitrary order tells us about the procedure, not about the data.
+\item \emph{Privacy and honesty.} Measuring a group's contribution requires each hospital to compute something from its patients' data and send it to the server. These messages must be protected as carefully as the model updates, and the hospitals must report honestly.
+\end{enumerate}
+
+\paragraph*{Contributions} This paper makes four contributions.
+\begin{itemize}
+\item We define a group's contribution as its Shapley value~\cite{shapley1953}: the average improvement the group brings when it is added to every possible combination of the other groups. We compare it with the group's share of the data, which tells us whether the group teaches the model more or less than its size suggests (Section~\ref{sec:method}).
+\item On real ECG data we show that order-dependent measures are unreliable while the Shapley value is stable, and that younger women contribute almost nothing to the model's confidence, mostly because they have few heart attacks in the data (Section~\ref{sec:contrib}).
+\item We implement the double-masking secure aggregation protocol of Bonawitz \emph{et al.}~\cite{bonawitz2017secagg} and attack it with a dishonest server and dishonest hospitals, mapping exactly when a single hospital's update can be exposed (Section~\ref{sec:security}).
+\item We show how a dishonest hospital can distort group contributions, and measure the accuracy cost of adding privacy noise to the updates (Sections~\ref{sec:integrity} and~\ref{sec:dp}).
+\end{itemize}
+
+\section{Background}
+\label{sec:background}
+This section introduces the main ideas the paper relies on.
+
+\subsection{Federated Learning}
+In federated learning, a central server coordinates several data holders, here hospitals, to train one model~\cite{mcmahan2017fedavg,kairouz2021advances}. Training runs in \emph{rounds}. In each round the server sends the current model to every hospital; each hospital trains it for a short time on its own patients and sends back the change it made, called its \emph{update}; the server averages the updates, weighting each hospital by its number of patients, and the result becomes the next model. This procedure is called federated averaging (FedAvg). Patient records never leave the hospital, but the updates are computed from them and can still leak information~\cite{melis2019leakage,zhu2019dlg}, which is why they are usually protected further (Sections~\ref{sec:bg-secagg} and~\ref{sec:bg-dp}).
+
+\subsection{Contribution Estimation and the Shapley Value}
+Contribution estimation asks how much each source of data improved a model. The simplest answer is the source's share of the data, but not all data is equally useful. A second answer, \emph{leave-one-out}, measures how much worse the model becomes when one source is removed; it misses value that two sources provide in common, since removing either one alone changes little. A third answer adds sources one at a time and credits each with the improvement it brings when it joins; this depends heavily on the order, because whoever joins first gets credit for everything the sources have in common.
+
+The Shapley value, from cooperative game theory~\cite{shapley1953}, fixes this by averaging the improvement a source brings over \emph{every possible order} of joining. It is the only way of dividing credit that (i) hands out exactly the total improvement, (ii) gives equal credit to sources that help equally, and (iii) gives nothing to a source that never helps. Its drawback is cost: with $N$ sources it needs the model's quality for all $2^N$ combinations of sources, so for many hospitals or individual patients it must be approximated~\cite{ghorbani2019datashapley,jia2019efficient}. With four patient groups there are only 16 combinations, so we compute it exactly.
+
+\subsection{Myocardial Infarction and the ECG}
+A myocardial infarction (MI), commonly called a heart attack, happens when blood flow to part of the heart muscle stops and the muscle is damaged. It often leaves characteristic changes on the electrocardiogram (ECG), a recording of the heart's electrical activity through electrodes on the skin. A standard 12-lead ECG records the heart from twelve angles for ten seconds. Deep learning models can learn to detect MI from these recordings~\cite{strodthoff2021benchmark}. We use the public PTB-XL dataset~\cite{wagner2020ptbxl,goldberger2000physionet}, which contains 21{,}799 ECGs labelled by cardiologists.
+
+\subsection{Data Skew: Label Skew and Demographic Skew}
+Data are \emph{skewed} when they are distributed unevenly, and two kinds matter here. \emph{Label skew} means the outcome we are predicting is more common in some groups than others: in our data, half of older men had an MI but only 5\% of younger women did. \emph{Demographic skew} across hospitals means hospitals see different kinds of patients: a women's hospital sees no men at all. Federated learning is known to train less smoothly when hospitals' data differ in this way~\cite{hsieh2020noniid}, and skew is exactly what can make some groups contribute less.
+
+\subsection{Secure Aggregation}
+\label{sec:bg-secagg}
+Secure aggregation lets the server learn the \emph{sum} of the hospitals' updates without seeing any single one~\cite{bonawitz2017secagg}. In its basic form, every pair of hospitals agrees on a shared random number; one adds it to its update and the other subtracts it. Each message on its own looks like random noise, but the random numbers cancel when the server adds all messages together. This breaks if a hospital drops out mid-round, because its partners' random numbers no longer cancel. The protocol therefore lets the remaining hospitals help the server remove a dropped hospital's random numbers, using \emph{secret sharing}~\cite{shamir1979share}: a secret is split into pieces so that any $t$ pieces (the \emph{threshold}) rebuild it but fewer reveal nothing.
+
+This recovery step creates a weakness. A dishonest server could \emph{pretend} a hospital dropped out after receiving its message, collect the pieces, remove the random numbers, and read that hospital's update. \emph{Double masking} closes this gap by adding a second, personal random number to each hospital's update. The server can recover it only for hospitals that did \emph{not} drop out, and honest hospitals never help recover both numbers for the same hospital, so lying about a dropout no longer reveals anything.
+
+\subsection{Differential Privacy}
+\label{sec:bg-dp}
+Differential privacy (DP)~\cite{dwork2014foundations} limits what any published result reveals about an individual by adding carefully sized random noise. The strength of the guarantee is summarized by a number $\varepsilon$: smaller is more private. In federated learning, noise can be added to the updates~\cite{mcmahan2018dpfedavg,wei2020dpfl} or to the measurements that are released. Splitting the noise between hospitals lets it be combined with secure aggregation~\cite{truex2019hybrid,kairouz2021ddg}.
+
+\section{Related Work}
+\label{sec:related}
+\paragraph*{Contribution in federated learning} Data Shapley~\cite{ghorbani2019datashapley} and its faster approximations~\cite{jia2019efficient} value individual training records. In federated learning, the Shapley value has been estimated per hospital by rebuilding models from stored updates~\cite{song2019profit}, within each training round~\cite{wang2020principled}, or with sampling shortcuts~\cite{liu2022gtg}. Related measures include influence functions~\cite{koh2017influence} and the Banzhaf value~\cite{wang2023banzhaf}. Fairness in federated learning has mostly been studied as equal accuracy across hospitals~\cite{li2020fair}. We are not aware of work that measures the contribution of patient groups that are spread across hospitals.
+
+\paragraph*{Bias in medical AI} Medical algorithms can disadvantage groups through biased labels~\cite{obermeyer2019dissecting} or under-diagnosis~\cite{seyyed2021underdiagnosis}, and ECG models have been audited for differences across ethnic groups~\cite{noseworthy2020bias}. Women's heart attacks are known to be under-recognized~\cite{mehta2016womenami}.
+
+\paragraph*{Attacks on secure aggregation} Secure aggregation protects individual updates only while the server follows the protocol. A dishonest server can send different models to different hospitals to single one out~\cite{pasquini2022eluding}, or piece individual updates together from many rounds of sums~\cite{lam2021disaggregation}. More efficient protocols exist~\cite{bell2020secagg,so2021turbo}. Released models can reveal whether a patient was in the training data (\emph{membership inference})~\cite{shokri2017membership,yeom2018privacy}, and dishonest participants can \emph{poison} training with bad data~\cite{bagdasaryan2020backdoor,fang2020poisoning}, which robust averaging methods try to resist~\cite{blanchard2017krum,pillutla2022rfa}.
+
+\section{Measuring Group Contribution}
+\label{sec:method}
+
+\begin{table}[t]
+\centering
+\caption{Notation}
+\label{tab:notation}
+\footnotesize
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$K$ & number of hospitals ($K=6$) \\
+\YM, \OM, \YF, \OF & younger/older men, younger/older women \\
+ & (younger = under 55 years) \\
+$S$ & a combination of groups \\
+$\vS(S)$ & value of $S$: drop in validation loss of a model \\
+ & trained on the groups in $S$ only \\
+$\phi_g$ & Shapley value (contribution) of group $g$ \\
+$\rho_g$ & data share of group $g$ \\
+$\pull_g$ & pull: contribution share divided by data share \\
+$t$ & secret-sharing threshold \\
+$c$ & number of dishonest hospitals working with the server \\
+$z$ & amount of privacy noise (noise multiplier) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Definition}
+Table~\ref{tab:notation} lists our notation. To measure how much a combination of groups $S$ is worth, every hospital keeps only its patients from the groups in $S$ and the hospitals train a model together exactly as usual. We then measure how much this model reduces the \emph{loss}, the standard measure of prediction error that also rewards being confident when right, on a separate validation set that contains all groups:
+\begin{equation}
+\vS(S) = L_{\text{val}}(\text{untrained model}) - L_{\text{val}}(\text{model trained on } S),
+\label{eq:value}
+\end{equation}
+averaged over five training runs with different random seeds. A group's contribution is its Shapley value
+\begin{equation}
+\phi_g=\sum_{S\not\ni g}\frac{|S|!\,(4-|S|-1)!}{4!}\big(\vS(S\cup\{g\})-\vS(S)\big),
+\label{eq:shapley}
+\end{equation}
+the average improvement group $g$ brings over all $4!=24$ orders in which the four groups could be added. The four contributions add up to the value of the full model, so each can be read as a share of it.
+
+\subsection{Comparing With the Group's Size}
+If every patient were equally useful, each group's share of the credit would equal its share of the data, $\rho_g$. We therefore report the \emph{pull} $\pull_g$, the group's share of the credit divided by its share of the data. A pull of 1 means the group teaches the model as much as its size suggests; below 1, less; above 1, more. We also report each group's contribution when the model is scored by AUROC, which only checks whether patients with MI are ranked above patients without it, and a ``who helps whom'' table in which the value is measured on one group's patients at a time.
+
+\subsection{Why Order Matters, and Why Shapley Removes It}
+Crediting groups one after another in a fixed order is exactly one of the 24 terms averaged in~\eqref{eq:shapley}. The Shapley value is the average over all of them, so by construction it cannot depend on any particular order. We measure how far a single order can be from this average.
+
+\subsection{Is It Affordable in Practice?}
+Four groups need 15 extra training runs per random seed, no matter how many hospitals take part. Each run is an ordinary federated training in which hospitals simply leave some of their own patients out, so the measurement can be made inside a real federation without moving any data.
+
+\subsection{Other Measures We Compare Against}
+We compare the Shapley value with the data share, leave-one-out, single-order credit, and a measure computed during training in which each hospital reports how well each group's records agree with the direction the model moved (\emph{gradient alignment}).
+
+\section{The Secure Federated System}
+\label{sec:protocol}
+
+\input{figures/system.tex}
+
+Fig.~\ref{fig:system} gives an overview. Every value a hospital sends, whether a model update or a measurement, goes through secure aggregation.
+
+\subsection{Double-Masking Secure Aggregation}
+We implemented the protocol of Bonawitz \emph{et al.}~\cite{bonawitz2017secagg}. For every message, each hospital creates fresh keys and uses a standard key-agreement method (X25519~\cite{rfc7748}) to agree on a shared random number with every other hospital. It also creates a personal random number. It splits both its key and its personal number into secret-sharing pieces~\cite{shamir1979share}, any $t$ of which rebuild the secret, and gives one piece of each to every hospital. It then sends its update with both kinds of random numbers added. The server announces which hospitals' messages arrived, and every hospital that is still present returns the pieces needed to remove the personal numbers of the hospitals that arrived and the shared numbers of those that dropped, but never both for the same hospital. Before doing so, each hospital checks that at least $t$ hospitals confirm they were shown the same list. If fewer than $t$ hospitals remain, the round is cancelled and the model stays unchanged. We use $t=\ThreshDefault$ out of 6 by default. The earlier version of our system used only the shared random numbers, with no recovery from dropouts.
+
+\subsection{Privacy of the Measurements}
+Besides model updates, hospitals send counts of patients and MI cases per group, and, after training, per-group counts of correct and incorrect predictions. Each hospital adds its share of random noise to these before sending (noise multiplier $z=5$), giving a combined privacy level of $\varepsilon=\AoneEpsZero$ per patient record over one training run~\cite{mironov2017renyi}. The model updates themselves carry no noise in the basic system; Section~\ref{sec:dp} tests adding it.
+
+\subsection{Who Might Misbehave}
+\begin{table}[t]
+\centering
+\caption{The attacks we test}
+\label{tab:threats}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}p{0.55cm}p{2.3cm}p{4.9cm}@{}}
+\toprule
+& Who & What they try \\
+\midrule
+A1 & Server $+$ $c$ hospitals & Subtract the dishonest hospitals' own updates from the total to expose the rest \\
+A2 & Dishonest server & Misuse dropout recovery to read one hospital's update (three strategies) \\
+A3 & Server with a leaked update & Guess the hospital's patient mix from it \\
+A4 & One hospital & Report a falsely high contribution for a group \\
+A5 & One hospital & Corrupt one group's labels (poisoning) \\
+A6 & Anyone with the model & Tell whether a patient was in the training data \\
+A7 & (defence) & Add privacy noise to the updates \\
+A8 & (reliability) & Hospitals genuinely dropping out \\
+\bottomrule
+\end{tabular}
+\end{table}
+Table~\ref{tab:threats} lists the attacks. We assume the server controls all communication and may work together with $c$ dishonest hospitals that hand over their own keys and pieces. A hospital's model update is the most sensitive message, because it carries no privacy noise and is sent together with the hospital's patient count.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Data and Groups}
+From PTB-XL (version 1.0.3) we label an ECG as MI if cardiologists marked an MI with at least 50\% confidence, and as normal if they marked it normal with at least 50\% confidence and recorded no other heart condition; all other ECGs are left out. Keeping one ECG per patient gives 11{,}908 patients, 3{,}510 of them with MI. Patients are grouped by sex and by age under or over 55. We use PTB-XL's recommended split into training (9{,}500 patients), validation and test (1{,}183) sets. The groups differ sharply in how often MI occurs (label skew): in the training set there are 1{,}830 younger men (19\% with MI), 2{,}858 older men (50\%), 2{,}113 younger women (5\%) and 2{,}699 older women (34\%). Only 99 younger women in the training set had an MI.
+
+\subsection{Hospitals}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_hospitals}
+\caption{Training patients per simulated hospital by group, with the share who had an MI. Hospital~1 treats only women; hospitals 2--6 receive a random mix.}
+\label{fig:hospitals}
+\end{figure}
+Patients are assigned to six simulated hospitals at random, except that hospital~1 receives a random third of the women and no men (Fig.~\ref{fig:hospitals}). This mimics a realistic network with one specialized hospital, the situation in which our earlier experiments suggested that training order matters most. Hospital~4 has the most even mix and serves as a reference.
+
+\subsection{Model and Training}
+Each hospital trains the same convolutional neural network, a type of deep learning model suited to signals such as ECGs. It has about 310{,}000 parameters and uses residual connections~\cite{he2016resnet} and group normalization~\cite{wu2018groupnorm}, a design choice that avoids problems with averaging models across hospitals whose patients differ~\cite{hsieh2020noniid}. In each of 30 rounds every hospital trains for one pass over its data with the AdamW optimizer~\cite{loshchilov2019adamw}. Because MI cases are fewer than normal ECGs, MI cases are given more weight in the loss. The contribution study uses five random seeds (75 training runs), the training-order study two seeds, and the attacks one seed. Experiments ran on an Apple M4 laptop. All code and result tables are public.
+
+\section{Results: How Much Each Group Contributes}
+\label{sec:contrib}
+
+\subsection{Who Teaches the Model}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_contribution}
+\caption{Each group's share of the credit (Shapley value) when the model is scored by loss, with 95\% confidence intervals over five runs, compared with its share of the data and its share when the model is scored by AUROC.}
+\label{fig:contribution}
+\end{figure}
+The federated model detects MI well, with a test AUROC of 0.975 overall (younger men 0.986, older men 0.979, younger women 0.926, older women 0.960). Fig.~\ref{fig:contribution} shows each group's contribution. Older men, older women and younger men all contribute more than their size suggests, with shares of 38.6\% (95\% confidence interval 35.6--41.0), 38.1\% (35.9--40.5) and 26.1\% (22.7--29.3), and pulls of 1.28, 1.34 and 1.35. Younger women make up 22.2\% of the training data but receive $-2.7\%$ ($-9.5$ to 5.3), which is indistinguishable from zero.
+
+The picture changes when the model is scored by AUROC: younger women then receive 23.2\%, close to their share of the data, and all four groups fall between 23\% and 26\%. In other words, younger women's ECGs help the model \emph{rank} patients correctly, but they do not make it more \emph{confident}. This matters clinically: the model catches 65.0\% of MI cases in younger women but 88.5\% in older men.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.8\columnwidth]{fig_cross}
+\caption{Who helps whom: the contribution (in loss units) of each group's training data (rows) to the predictions for each group (columns). Positive values mean the data helped.}
+\label{fig:cross}
+\end{figure}
+Fig.~\ref{fig:cross} shows why the effects cancel out. Younger women's data improve the predictions for younger women ($+0.097$) and younger men ($+0.099$) but make them worse for older men ($-0.110$) and older women ($-0.107$). Since 95\% of younger women's ECGs are normal, their data push the model towards answering ``normal'', which suits the two younger groups, where MI is rare, and hurts the two older groups, where it is common. Training without younger women lowers their own AUROC from 0.926 to 0.915, so their data are not useless to them.
+
+\paragraph*{Is it who they are, or how few heart attacks they have?}
+We tested this with an earlier, smaller design in which every group was cut down to the same size as younger women (779 patients) and the same MI rate (13\%). There, younger women's share rose from $-1.8\%$ with their natural MI rate to 20.0\% (6.1 to 32.8), statistically no different from a fair share. Most of the gap therefore comes from the small number of MI cases among younger women, not from their ECGs being less informative.
+
+\subsection{Does Training Order Matter?}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_order}
+\caption{Credit given to each group depending on the order in which groups are added. Grey bars: the range over all 24 possible orders, using the same trained models. Dots: average credit when the group is added first or last. Diamonds: the Shapley value, with a 95\% interval over runs.}
+\label{fig:order}
+\end{figure}
+Fig.~\ref{fig:order} shows why order-dependent credit cannot be trusted. Using the \emph{same} trained models, crediting groups one at a time gives older women anywhere from 2.1\% to 99.1\% of the credit, older men 2.3\% to 98.1\% and younger men $-0.6\%$ to 78.5\%. Whichever group is added first takes 75--96\% of the credit, and whichever is added last gets 0--7\%. Across orders, a group's share varies by 35 to 41 percentage points (standard deviation), whereas the Shapley value varies by only 2.6 to 3.7 points across repeated runs. Younger women are the exception: they receive almost nothing in every order, because they add little whenever they join.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_institution_order}
+\caption{Hospital order. Each group's test AUROC when hospitals train one after another, depending on which hospital trains last in each round (two runs). With normal FedAvg, where hospitals train at the same time, order has no effect (AUROC 0.976 in every order).}
+\label{fig:instorder}
+\end{figure}
+There is a second kind of order: the order in which \emph{hospitals} train. With standard FedAvg all hospitals train at the same time, so their order has no effect (test AUROC 0.976 in every order). If hospitals instead train one after another, overall AUROC still changes little (0.970 to 0.977), but younger women's AUROC moves from 0.921 to 0.954 depending on which hospital trains last, and is highest when the women's hospital goes last (Fig.~\ref{fig:instorder}). The gradient-alignment measure computed during training inherits this problem: younger women's share swings from $-20.5\%$ to 55.9\% between hospital orders. The lesson is that hospital order is removed by training in parallel, and group order is removed by the Shapley value.
+
+\subsection{Comparison With Simpler Measures}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_loo}
+\caption{Shapley value versus leave-one-out (same models), with a 95\% interval over runs for leave-one-out.}
+\label{fig:loo}
+\end{figure}
+Leave-one-out needs only five of the 16 models, but it credits each group only with what no other group can provide. Because the four groups teach the model largely the same things, the leave-one-out values together account for only 12\% of the model's total improvement; younger men even receive $-5.2\%$, although their Shapley share is 26.1\%, and the results vary widely between runs (Fig.~\ref{fig:loo}). Compared with the Shapley value, the data share is off by 12.5 percentage points on average, leave-one-out by 18.2 points and the worst single order by 30.6 points.
+
+\begin{table}[t]
+\centering
+\caption{Shapley values (in loss units) for the whole federation and for two hospitals training alone}
+\label{tab:scopes}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Setting & \YM & \OM & \YF & \OF & Order agreement \\
+\midrule
+All 6 hospitals & 0.203 & 0.300 & $-0.021$ & 0.296 & 0.51 \\
+Hospital 1 alone (women) & -- & -- & $-1.143$ & 1.478 & 1.00 \\
+Hospital 4 alone (mixed) & 0.047 & 0.372 & $-0.426$ & 0.267 & 0.44 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Contribution Inside a Single Hospital}
+Table~\ref{tab:scopes} repeats the measurement for two hospitals training on their own. The last column is Kendall's $W$~\cite{kendall1939rankings}, which measures how similarly different orders rank the groups (1 means identical rankings). In the women's hospital, older women provide all of the value and younger women reduce it; with only two groups and one dominant, every order ranks them the same. In the evenly mixed hospital~4, about 1{,}600 patients are too few for stable results: rankings agree poorly across orders ($W=0.44$) and even across repeated runs ($W=0.39$). Group contribution only becomes measurable at the scale of the whole federation, which is itself an argument for hospitals working together.
+
+\section{Results: Attacks on Secure Aggregation}
+\label{sec:security}
+All attacks below are run against our double-masking implementation using real model updates (\AttackBackend{} model, one run).
+
+\subsection{Misusing Dropout Recovery (A2)}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.82\textwidth]{fig_a2_matrix}
+\caption{What a dishonest server can learn about hospital~1, for basic (pairwise) and double masking, by secret-sharing threshold $t$ and number of dishonest hospitals $c$ helping the server (6 hospitals). \textcolor{crit}{read}: the hospital's update is exposed. $\Sigma m$: the server can only learn a sum of $m$ honest hospitals' updates. --: the server learns nothing. Each cell was checked by actually rebuilding the update from the protocol's real keys and pieces.}
+\label{fig:a2}
+\end{figure*}
+We tested three ways a dishonest server could try to read one hospital's update (Fig.~\ref{fig:a2}).
+
+\emph{Dropout lie.} The server receives the hospital's message, then tells everyone else that the hospital dropped out and collects the pieces needed to remove its shared random numbers. With basic masking this exposes the update in every setting, even with no dishonest hospitals at all. Double masking stops it: the personal random number of a ``dropped'' hospital is never released, so the attack only works if the dishonest hospitals alone hold $t$ pieces ($c \geq t$).
+
+\emph{Split view.} The server tells some hospitals that the victim dropped (to get pieces of its shared numbers) and the others that it did not (to get pieces of its personal number). Trying every way of splitting the hospitals, we found this works exactly when $6 + c \geq 2t$. With the default $t=5$, four of the other five hospitals would have to cooperate with the server; with $t \le 3$ it works with none. The extra check, in which hospitals confirm they saw the same list, did not change any outcome in our tests, because a hospital that hands over pieces also confirms the list it was shown, so the server needs the same number of hospitals either way.
+
+\emph{Isolation.} Here the server ignores the messages of honest hospitals and declares them dropped, so that the protocol honestly returns the sum of only the victim, the dishonest hospitals, and as few other hospitals as the threshold requires. The dishonest hospitals then subtract their own updates. The server learns a sum of $\max(1, t-c)$ honest updates, and the victim's update alone once $c \geq t-1$. Masking cannot prevent this, because the protocol is working as designed; only the threshold limits it. Fig.~\ref{fig:a1} shows the effect: even with no dishonest hospitals, the overall average already resembles the victim's update (cosine similarity \AoneCosZero, where 1 means identical direction) because all hospitals start from the same model; isolation raises this to \AoneIsoCosThree{} with three dishonest hospitals and exposes the update with four, one fewer than simple collusion needs. Genuine dropouts were always recovered correctly.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_a1_collusion}
+\caption{How closely what the server learns matches the victim hospital's update (cosine similarity), as more hospitals help the server, with and without isolation ($t=\ThreshDefault$).}
+\label{fig:a1}
+\end{figure}
+
+\subsection{Genuine Dropouts (A8)}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_a8_dropout}
+\caption{Hospitals genuinely dropping out: share of training rounds cancelled because fewer than $t$ hospitals remained, and the final test AUROC, by the chance that each hospital misses a round.}
+\label{fig:a8}
+\end{figure}
+Dropout recovery is the reason double masking exists, and the threshold trades security against reliability. When each hospital misses each round with probability 0.1, 0.2 or 0.3, a threshold of $t=4$ cancelled \AeightFourOneAb, \AeightFourTwoAb{} and \AeightFourThreeAb{} of 30 rounds, while $t=5$ cancelled \AeightFiveOneAb, \AeightFiveTwoAb{} and \AeightFiveThreeAb{} (Fig.~\ref{fig:a8}). Final test AUROC changed from \AeightAucZero{} with no dropouts to \AeightFiveThreeAuc{} at $t=5$ with 30\% dropouts. The cryptography added about \AeightSecPerRound\,s per round and \AeightKB\,kB of extra data per hospital, small next to the training itself.
+
+\subsection{What a Leaked Update Reveals (A3)}
+\begin{table}[t]
+\centering
+\caption{A3: patient mix (\YM/\OM/\YF/\OF, \%) and MI rate (\%) guessed from one leaked update. TVD measures the error (0 = perfect); TVD$_0$ is the error of simply guessing the average mix.}
+\label{tab:a3}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\input{figures/tab_a3.tex}
+\end{table}
+If one update does leak, what can the server learn? The hospital's patient count is sent openly with it. To guess the hospital's patient mix, the server compares the update with updates it computes itself on public data from each group. Table~\ref{tab:a3} shows the results. On average the guessed mix is off by \AthreeTvdAtt{} (total variation distance, TVD), against \AthreeTvdGuess{} for simply guessing the average mix, and the guessed MI rate is off by \AthreeMiErr{} against \AthreeMiErrGuess{} for guessing the average rate. In our setting, a single early update does not reveal a hospital's patient mix better than a reasonable guess. The real risk of a leaked update is the update itself, from which other attacks can reconstruct patient data~\cite{zhu2019dlg,melis2019leakage}.
+
+\subsection{Was This Patient in the Training Data? (A6)}
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_a6_membership}
+\caption{Membership inference on the final model, by group (numbers of training and test patients in parentheses). 0.5 means the attacker does no better than chance.}
+\label{fig:a6}
+\end{figure}
+Anyone who obtains the finished model can try to tell whether a given patient's ECG was used to train it, by checking whether the model's error on that ECG is unusually low~\cite{yeom2018privacy}. This attack reached an AUROC of \AsixAll{} overall, \AsixMI{} for MI patients and \AsixYFMI{} for younger women with MI, where 0.5 is chance (Fig.~\ref{fig:a6}). Younger women with MI are the group a model is most likely to memorize, but with only 12 of them in the test set the estimate is too uncertain to draw conclusions. Secure aggregation offers no protection against this attack, because it protects messages, not the finished model.
+
+\section{Results: Dishonest Hospitals}
+\label{sec:integrity}
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{fig_a4_a5}
+\caption{(a) A4: hospital~5 reports a falsely high contribution for younger women, using the measure computed during training. (b) A5: hospital~4 flips half of its older men's labels; the measured contribution of each group.}
+\label{fig:a4}
+\end{figure*}
+Because secure aggregation hides who sent what, the server cannot check the contribution figures that hospitals report during training. In A4, hospital~5 reports the largest value an honest younger-woman record could ever produce for each of its younger women. No range check could catch this, yet younger women's share rises from \AfourHonest{} to \AfourInRange{} (Fig.~\ref{fig:a4}a). This is a strong reason not to rely on contributions that hospitals compute and report themselves. The Shapley value is calculated from retrained models rather than from reports, so a lie would have to survive 15 separate trainings to affect it.
+
+In A5, hospital~4 deliberately mislabels half of its older men. Overall test AUROC hardly changes (\AfiveAucHonest{} to \AfiveAucPoison), but the contribution credited to older men falls from \AfiveOMHonest{} to \AfiveOMPoison{} (Fig.~\ref{fig:a4}b). Because contribution is reported per patient group, the damage caused by one hospital is blamed on a group of patients who did nothing wrong. Group-level reporting therefore needs to be paired with checks on individual hospitals.
+
+\section{Defence: Adding Privacy Noise to Updates}
+\label{sec:dp}
+\begin{table}[t]
+\centering
+\caption{A7: privacy noise on the updates (size limit $C=\AsevenClip$, 30 rounds). Larger $z$ means more noise and smaller $\varepsilon$ (stronger privacy).}
+\label{tab:a7}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\input{figures/tab_a7.tex}
+\end{table}
+Since no form of secure aggregation stops isolation when enough hospitals are dishonest, the updates themselves need protection. We limit the size of each hospital's update, give every hospital equal weight so its patient count no longer needs to be sent, and add random noise, which gives each hospital a differential privacy guarantee~\cite{mcmahan2018dpfedavg}. Table~\ref{tab:a7} shows the trade-off. With noise multiplier $z=1$ ($\varepsilon=41$ over 30 rounds), test AUROC is \AsevenOneAuc{} compared with \AsevenZeroAuc{} without noise, and younger women's AUROC is \AsevenOneYF; at $z=2$ it is \AsevenTwoAuc. Even these weak privacy levels cost accuracy, and younger women's accuracy falls faster than the average. With only six hospitals, strong privacy is expensive, and the smallest group pays first.
+
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph*{What the measurement means} The Shapley value answers ``how much did the model learn from this group's data?'', not ``how well does the model serve this group?''. The two can differ: younger women are served reasonably well (AUROC 0.926) while contributing almost nothing to the model's confidence. Reporting both, together with how many MI cases the model catches in each group, is what makes the result useful. The size-matched comparison suggests the fix is to collect more MI cases from younger women, not simply more younger women.
+
+\paragraph*{Order} Two kinds of order distorted our earlier results. Hospital order comes from how training is scheduled and disappears when hospitals train in parallel. Group order comes from how credit is assigned and disappears with the Shapley value, which with few groups costs only 15 extra training runs per seed.
+
+\paragraph*{Security} Double masking is necessary: with basic masking and dropout recovery, a server can read any hospital's update without help. It is not sufficient: through isolation, the threshold becomes the only protection, and with six hospitals and $t=5$, four dishonest hospitals are enough. Small federations should choose the threshold so that $6 + c < 2t$ for the number of dishonest hospitals they want to withstand, accept that more rounds will be cancelled when hospitals drop out, and consider adding noise to the updates.
+
+\paragraph*{Limitations} The hospitals are simulated from one dataset with one random split, whereas real hospitals differ in equipment, labelling practice and patients. Age is divided at one cut-off and sex is binary as recorded in PTB-XL. The attacks use one training run and the contribution study five. The size-matched comparison comes from an earlier, smaller design. The secure delivery of pieces between hospitals and the hospitals' confirmations are simulated, although the key agreement and secret sharing are real.
+
+\section{Conclusion}
+We measured how much each demographic group of patients contributes to a federated heart attack detector, using the Shapley value over combinations of groups and comparing it with each group's share of the data. Unlike order-based and leave-one-out measures, it is stable and does not depend on the order of training or crediting. It revealed that younger women, 22\% of the data, contribute almost nothing to the model's confidence, largely because few of them had a heart attack, a finding that measuring contribution per hospital would miss. Moving to double-masking secure aggregation protects hospitals against a server that lies about dropouts and keeps training running when hospitals drop out, but isolation, false reports and poisoning remain, and call for a carefully chosen threshold, contribution measured from retrained models rather than reports, and privacy noise on the updates.
+
+\paragraph*{Beyond heart attacks} Nothing in the method is specific to MI. Any federated medical model faces the same question of whose data it learns from, and the same mix of label skew and demographic skew. Examples include cancer screening from mammograms or skin images, where disease rates and image appearance vary with age, sex and skin tone; sepsis or readmission prediction from health records across hospitals that serve different communities; and rare diseases, where a few specialist centres hold most cases. Groups can also be defined by ethnicity, income, insurance status, region or type of hospital rather than age and sex. In each case, group-level Shapley values can show regulators and hospital networks whether a model has really learned from the patients it will be used on, and where new data collection would help most. As in this study, the number of groups should stay small enough for an exact calculation, and the results should be reported alongside per-group accuracy and with the privacy protections and attacks studied here in mind.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

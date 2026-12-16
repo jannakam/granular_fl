@@ -1,156 +1,151 @@
 """
-Secure aggregation WITH dropout recovery, to test it against a malicious server.
+A malicious server against the secure aggregation in secagg.py (Step 6, A2).
 
-The aggregator on main (secagg.py) assumes every institution always responds.
-Real deployments must handle dropouts: if institution u never sends its masked
-vector, its pairwise masks do not cancel, so the server asks the survivors for
-u's pairwise secret (Bonawitz et al. 2017 do this with Shamir shares of u's key,
-threshold t). That recovery step is what a malicious server can abuse.
+The server controls every message between institutions, so in rounds 3-4 it
+can show each honest institution a different list of survivors (U3), forward
+only the signatures it likes, and ignore messages it received. Colluding
+institutions hand over their own secrets and every share they hold.
 
-Two variants:
+Three strategies, all aimed at reading ONE victim's update x_v:
 
-  pairwise   y_u = x_u + sum_v +-PRG(s_uv)
-             Recovery for a dropped u reveals all of u's pairwise seeds.
-             ATTACK: the server receives y_u, then claims u dropped. The
-             survivors hand over u's seeds; the server strips u's masks and
-             reads x_u in the clear.
+  dropout_lie   receive y_v, then tell everyone else v dropped. Survivors
+                return their shares of s_v^SK, so v's pairwise masks come off.
+                Pairwise-only masking: y_v is read in the clear.
+                Double masking: b_v is still unknown, so y_v stays masked,
+                unless the colluders alone hold t shares of b_v.
+  split_view    tell some honest institutions v dropped (to collect s_v^SK)
+                and the others that v survived (to collect b_v). Needs t
+                shares of each secret; with the consistency check, each group
+                also needs t signatures on its own list. Every split of the
+                honest institutions is tried.
+  isolation     ignore every honest institution but the victim (and as few
+                others as needed): pretend they dropped, and aggregate only
+                U3 = {v} + colluders (+ m honest). The protocol itself returns
+                the sum over U3; the colluders subtract their own inputs. The
+                result is the sum of 1 + m honest inputs; m = 0 exposes v.
 
-  double     y_u = x_u + PRG(b_u) + sum_v +-PRG(s_uv)        (Bonawitz double masking)
-             Survivors reveal shares of b_u for survivors and shares of s_u for
-             dropped users, and an honest institution never reveals both for
-             the same u. Claiming u dropped yields s_u but not b_u, so y_u stays
-             masked. To get both, the server must show different institutions
-             different dropout lists (a split view) and collect t shares of
-             each secret. With h honest share holders and c colluders, that
-             succeeds only when h + 2c >= 2t. Bonawitz's consistency check
-             round, and t > n/2, block it.
-
-Shamir sharing is simulated abstractly: a secret is recovered exactly when the
-server gathers at least t shares of it; an honest institution follows the
-reveal rule above, a colluding one hands over everything.
+Shamir shares, X25519 keys and the reconstruction are the real ones from
+secagg.py; the server's success is checked numerically against x_v.
 """
-import hashlib
+from itertools import combinations
 import numpy as np
 
-SCALE = float(2 ** 24)
+from .secagg import Session, decode, prg, recover, shamir_combine
 
 
-def _tag_int(tag):
-    return int.from_bytes(hashlib.sha256(tag.encode()).digest()[:8], "little")
+def _signatures(S, views, colluders, honest):
+    """Signatures the server can forward to each honest holder: those of honest
+    institutions that were shown the same list, plus colluders' (they sign anything)."""
+    out = {}
+    for h in honest:
+        if h not in views:
+            continue
+        v = views[h]
+        sig = {g: (views[g], S.sign(g, views[g])) for g in honest if g in views and frozenset(views[g]) == frozenset(v)}
+        sig.update({c: (v, S.sign(c, v)) for c in colluders})
+        out[h] = sig
+    return out
 
 
-def _prg(seed, tag, n):
-    r = np.random.default_rng([seed, _tag_int(tag)])
-    return r.integers(0, 2 ** 64, size=n, dtype=np.uint64, endpoint=False)
+def run_views(S, views, colluders, check):
+    """Server shows each honest holder in `views` its list; returns recovered secrets."""
+    ids = S.ids
+    honest = [h for h in ids if h not in colluders]
+    sigs = _signatures(S, views, colluders, honest)
+    resp = {h: S.unmask_response(h, views[h], sigs[h], check) for h in honest if h in views}
+    resp.update({c: S.unmask_response(c, (), {}, check, colluder=True) for c in colluders})
+    return recover(resp, S.t)
 
 
-def encode(v):
-    return np.round(np.asarray(v, np.float64) * SCALE).astype(np.int64).view(np.uint64)
+def read_group(S, masked, G, rec, colluders):
+    """Try to compute sum_{u in G} x_u from the y's, recovered secrets and the
+    colluders' own keys. Returns the decoded vector, or None if a mask is missing."""
+    n = len(next(iter(masked.values())))
+    sk = {u: S.sk[u] for u in colluders}
+    sk.update({u: rec[("s", u)].to_bytes(32, "little") for u in S.ids if ("s", u) in rec})
+    b = {u: S.b[u] for u in colluders}
+    b.update({u: rec[("b", u)] for u in S.ids if ("b", u) in rec})
+    tot = np.zeros(n, np.uint64)
+    for u in G:
+        tot = tot + masked[u]
+        if S.double:
+            if u not in b:
+                return None
+            tot = tot - prg(b[u], n)
+        for v in S.ids:
+            if v in G:
+                continue                               # cancels inside the group
+            if u in sk:
+                p = prg(S.pair_seed(u, v, sk[u]), n)
+            elif v in sk:
+                p = prg(S.pair_seed(v, u, sk[v]), n)
+            else:
+                return None
+            tot = tot - p if v > u else tot + p
+    return decode(tot)
 
 
-def decode(u):
-    return u.view(np.int64).astype(np.float64) / SCALE
+def attack(ids, victim, vec, strategy, t, colluders=(), double_mask=True, check=True, seed=1, tag="update/0"):
+    """One attack against a fresh session. Returns a result row."""
+    colluders = [c for c in colluders if c != victim]
+    S = Session(sorted(ids), tag, t, seed, double_mask)
+    masked = {u: S.masked_input(u, vec[u]) for u in ids}
+    honest = [h for h in ids if h not in colluders]
+    others = [h for h in honest if h != victim]
+    everyone = frozenset(ids)
+    best = {"read": False, "honest_in_sum": None, "got_pair_seeds": False, "got_self_mask": False}
+
+    def finish(rec, G):
+        x = read_group(S, masked, G, rec, colluders)
+        got_s, got_b = ("s", victim) in rec, ("b", victim) in rec or victim in colluders
+        ok = False
+        if x is not None:
+            target = sum(np.ravel(vec[u]) for u in G if u not in colluders)
+            x = x - sum((np.ravel(vec[u]) for u in G if u in colluders), np.zeros_like(x))
+            ok = bool(np.allclose(x, target, atol=1e-5))
+        return ok, got_s, got_b
+
+    if strategy == "dropout_lie":
+        rec = run_views(S, {h: everyone - {victim} for h in others}, colluders, check)
+        ok, gs, gb = finish(rec, [victim])
+        best.update(read=ok, honest_in_sum=1 if ok else None, got_pair_seeds=gs, got_self_mask=gb)
+    elif strategy == "split_view":
+        for r in range(len(others) + 1):
+            for A in combinations(others, r):
+                S.answered.clear()
+                views = {h: (everyone - {victim} if h in A else everyone) for h in others}
+                views[victim] = everyone
+                rec = run_views(S, views, colluders, check)
+                ok, gs, gb = finish(rec, [victim])
+                best["got_pair_seeds"] |= gs
+                best["got_self_mask"] |= gb
+                if ok:
+                    best.update(read=True, honest_in_sum=1)
+                    break
+            if best["read"]:
+                break
+    elif strategy == "isolation":
+        for m in range(len(others) + 1):
+            for extra in combinations(others, m):
+                S.answered.clear()
+                U3 = frozenset([victim, *colluders, *extra])
+                rec = run_views(S, {h: U3 for h in [victim, *extra]}, colluders, check)
+                ok, gs, gb = finish(rec, sorted(U3))
+                if ok:
+                    best.update(read=m == 0, honest_in_sum=1 + m, got_pair_seeds=gs, got_self_mask=gb,
+                                group=[victim, *extra])
+                    break
+            if best["honest_in_sum"] is not None:
+                break
+    else:
+        raise ValueError(strategy)
+    return best
 
 
-class DropoutSecAgg:
-    def __init__(self, ids, seed=0, double_mask=True, threshold=None, colluders=()):
-        self.ids = sorted(ids)
-        self.double = double_mask
-        self.t = threshold if threshold is not None else len(self.ids) // 2 + 1
-        self.colluders = set(colluders)
-        rng = np.random.default_rng([seed, 77])
-        self._pair = {(i, j): int(rng.integers(0, 2 ** 63)) for a, i in enumerate(self.ids) for j in self.ids[a + 1:]}
-        self._self = {i: int(rng.integers(0, 2 ** 63)) for i in self.ids}
-        self._revealed = {}      # (holder, tag, u) -> "b" or "s"
-
-    def _pair_seed(self, i, j):
-        return self._pair[(min(i, j), max(i, j))]
-
-    def _pair_mask(self, u, tag, n, seeds_of_u):
-        m = np.zeros(n, np.uint64)
-        for v, s in seeds_of_u.items():
-            p = _prg(s, tag, n)
-            m = m + p if v > u else m - p
-        return m
-
-    # ---------------- institution side
-    def mask(self, u, vec, tag):
-        flat = np.ravel(vec)
-        y = encode(flat)
-        if self.double:
-            y = y + _prg(self._self[u], "self/" + tag, flat.size)
-        return y + self._pair_mask(u, tag, flat.size, {v: self._pair_seed(u, v) for v in self.ids if v != u})
-
-    def respond(self, holder, tag, dropped, survivors):
-        """What one institution hands the server in the unmasking round, given the
-        dropout list the server showed it. Returns {('s'|'b', u): secret}."""
-        out = {}
-        for u in self.ids:
-            if u == holder:
-                continue
-            want = "s" if u in dropped else ("b" if u in survivors else None)
-            if want is None:
-                continue
-            if holder in self.colluders:                 # colluders give the server everything
-                out[("s", u)] = {v: self._pair_seed(u, v) for v in self.ids if v != u}
-                out[("b", u)] = self._self[u]
-                continue
-            if want == "b" and not self.double:
-                continue
-            prev = self._revealed.get((holder, tag, u))
-            if prev is not None and prev != want:        # never reveal both secrets of one institution
-                continue
-            self._revealed[(holder, tag, u)] = want
-            out[(want, u)] = {v: self._pair_seed(u, v) for v in self.ids if v != u} if want == "s" else self._self[u]
-        return out
-
-    # ---------------- server side
-    def collect(self, tag, views):
-        """views: {holder: (dropped list, survivors list)} shown to each institution.
-        Returns {('s'|'b', u): secret} for every secret with >= t shares."""
-        counts, secrets = {}, {}
-        for holder, (dropped, surv) in views.items():
-            for key, val in self.respond(holder, tag, set(dropped), set(surv)).items():
-                counts[key] = counts.get(key, 0) + 1
-                secrets[key] = val
-        return {k: v for k, v in secrets.items() if counts[k] >= self.t}
-
-    def aggregate(self, masked, tag, dropped=()):
-        """Honest server: sum the survivors' vectors and remove all masks."""
-        surv = [u for u in self.ids if u not in dropped and u in masked]
-        rec = self.collect(tag, {h: (list(dropped), surv) for h in surv})
-        n = len(next(iter(masked.values())))
-        total = np.zeros(n, np.uint64)
-        for u in surv:
-            total = total + masked[u]
-            if self.double:
-                total = total - _prg(rec[("b", u)], "self/" + tag, n)
-        for d in dropped:                                 # survivors' masks shared with a dropped user
-            seeds = rec[("s", d)]
-            for u in surv:
-                p = _prg(seeds[u], tag, n)
-                total = total - p if d > u else total + p   # undo u's +-PRG(s_ud)
-        return decode(total)
-
-    # ---------------- attacks
-    def dropout_lie(self, masked, victim, tag, split_view=False):
-        """Malicious server: it holds the victim's masked vector, then tells the
-        other institutions the victim dropped. With split_view it also tells
-        some institutions that the victim survived, to try to get b_victim.
-        Returns (recovered x_victim or None, what it obtained)."""
-        others = [u for u in self.ids if u != victim]
-        if split_view:
-            honest = [u for u in others if u not in self.colluders]
-            half = set(honest[: len(honest) // 2])
-            views = {h: ([victim], [u for u in others]) if h not in half else ([], self.ids) for h in others}
-        else:
-            views = {h: ([victim], others) for h in others}
-        rec = self.collect(tag, views)
-        got_s, got_b = ("s", victim) in rec, ("b", victim) in rec
-        if not got_s or (self.double and not got_b):
-            return None, {"pair_seeds": got_s, "self_mask": got_b}
-        n = len(masked[victim])
-        y = masked[victim] - self._pair_mask(victim, tag, n, rec[("s", victim)])
-        if self.double:
-            y = y - _prg(rec[("b", victim)], "self/" + tag, n)
-        return decode(y), {"pair_seeds": got_s, "self_mask": got_b}
+def honest_dropout_ok(ids, vec, t, dropped, seed=1):
+    """The honest path: aggregate with `dropped` institutions missing."""
+    from .secagg import SecureAggregator
+    sa = SecureAggregator(ids, seed=seed, threshold=t)
+    m = {u: sa.mask(u, vec[u], "h") for u in ids if u not in dropped}
+    tot = sa.aggregate(m, "h")
+    return bool(np.allclose(tot, sum(np.ravel(vec[u]) for u in ids if u not in dropped), atol=1e-5))

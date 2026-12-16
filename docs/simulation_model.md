@@ -22,7 +22,7 @@ flowchart LR
         I6["Institution 6<br/>…"]
     end
 
-    I1 & I2 & I6 -- "masked vectors only" --> SA["Secure aggregation<br/>pairwise masks cancel in the sum<br/>(secagg.py)"]
+    I1 & I2 & I6 -- "masked vectors only" --> SA["Secure aggregation<br/>double masking: pairwise + self masks,<br/>Shamir shares, dropout recovery<br/>(secagg.py)"]
     SA --> SRV["Server<br/>sees totals only"]
     SRV -- "global model w(t+1)" --> I1 & I2 & I6
     SRV --> OUT["Released per run<br/>data share · MI rate · TVD<br/>contribution share · pull<br/>per-cohort sensitivity / specificity · ε"]
@@ -83,7 +83,7 @@ exposes an institution's update exactly, and the record count n_k travels with i
 | Model | 1-D ResNet CNN, ~310k parameters (torch); logistic on median beats (numpy) | `cohort_fl/model.py`, `backends.py` |
 | Training | FedAvg, R = 30 rounds, 1 local epoch, weighted BCE (MI weight = #normal / #MI) | `protocol.py` |
 | Randomness | seed → initial model, batch order, dropout, DP noise | `--seed`, `--seeds` |
-| Secure aggregation | pairwise additive masks mod 2^64; dropout-recovery variants for Step 6 | `secagg.py`, `secagg_dropout.py` |
+| Secure aggregation | double masking (Bonawitz et al. 2017): X25519 pairwise keys, self mask, Shamir t-of-K shares, consistency check, dropout recovery; t = floor(2K/3)+1 = 5 (`--threshold`); `Config.dropout` for honest dropouts | `secagg.py`; attacks in `secagg_dropout.py` |
 | Differential privacy | Gaussian, noise multiplier z (default 5), split across institutions, RDP accounting | `privacy.py` |
 | Contribution, in training | gradient alignment −∇L_i·Δ, clipped, summed per cohort | `protocol.py` (Step 4) |
 | Contribution, definition | seed-averaged cohort Shapley on validation loss | `contribution.py` |
@@ -137,11 +137,12 @@ contribution should move with it.
 | # | Bad actor | Assumption broken | What happens | Mitigation |
 |---|---|---|---|---|
 | A1 | Server + c colluding institutions | non-collusion | learns the sum of the K − c honest updates; at c = K − 1 reads the victim's update exactly. DP on measurements weakens to z·√((K − c)/K) | DP noise on updates too; require a minimum number of honest parties; trusted hardware |
-| A2 | Server lying about dropouts | honest server | pairwise-only masking: victim's update read with **no** collusion. Double masking blocks it unless the server splits its view and h + 2c ≥ 2t | Bonawitz double masking, threshold t > n/2, consistency-check round |
+| A2 | Server abusing dropout recovery | honest server | dropout lie: pairwise-only masking reads the victim with **no** collusion; double masking needs c ≥ t. Split view: succeeds iff K + c ≥ 2t. Isolation (declare honest institutions dropped): the server learns sums of max(1, t − c) honest updates under any masking, so c ≥ t − 1 exposes the victim | choose t with K + c < 2t; DP on updates |
 | A3 | Server with a leaked update | — (consequence of A1 / A2) | infers the institution's MI rate closely and its cohort mix when skewed; record count is sent in clear | DP on updates; hide n_k (fixed-size weighting) |
 | A4 | Dishonest institution | honest institutions | inflates one cohort's contribution share; a lie inside the clip bound is undetectable | verify against retraining Shapley; zero-knowledge proofs of correct computation; robust aggregation of the scalars |
 | A5 | Poisoning institution | honest data | the cohort whose labels were flipped loses contribution and accuracy: the demographic group is blamed for one institution's behaviour | report per institution × cohort under DP; anomaly checks on updates |
 | A6 | Anyone holding the released global model | — (no collusion needed) | loss-threshold membership inference: was this patient's ECG in training? Scored per cohort, since small cohorts (YF with MI) are memorised more | DP on updates (A7); record-level DP-SGD; fewer rounds |
+| A8 | Honest dropouts | — | rounds abort when fewer than t survive; reports aborted rounds, AUROC and crypto overhead | lower t (trades security) |
 | A7 | (mitigation, not an attack) | — | clip every update to norm C and add distributed Gaussian noise z·C to the sum (institution-level DP-FedAvg), equal weights so n_k is not sent; re-runs A3 on the noisy leaked update and A6 on the final model, and reports the AUROC cost per cohort | — |
 
 `python step6_attacks.py --only A6 A7 ...` runs just these two (output folder suffix `_A6A7`).

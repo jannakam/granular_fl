@@ -26,7 +26,7 @@ from .cohorts import COHORTS, N_COHORTS
 from .data import pooled
 from .metrics import auroc, rate
 from .privacy import Accountant, local_noise
-from .secagg import SecureAggregator
+from .secagg import Aborted, SecureAggregator
 from .skew import institution_tvds
 
 
@@ -50,6 +50,11 @@ class Config:
     update_noise: float = 0.0        #   and add distributed Gaussian noise z * update_clip to the sum (institution-
                                      #   level DP on the updates); with either > 0, updates are equally weighted
                                      #   so the record count n_k is no longer sent. 0 / 0 = protocol as on main.
+    secagg_threshold: int = 0        # Shamir threshold t of the double-masking secure aggregation
+                                     #   (0 = floor(2K/3) + 1, i.e. 5 of 6 institutions)
+    double_mask: bool = True         # False = pairwise masks only (the protocol before double masking)
+    dropout: float = 0.0             # probability that an institution drops out of a FedAvg round after the
+                                     #   key-sharing round (honest dropouts; measurements are always complete)
     measure_every: int = 1           # Step 4 measured every k-th round
     monitor_every: int = 5           # oracle validation AUROC printed every k rounds (0 = never)
 
@@ -121,10 +126,18 @@ class Institution:
 def fedavg_round(w, t, train_sets, backend, cfg, sa):
     """One FedAvg round under secure aggregation: each institution trains the
     global model locally and sends its masked, size-weighted update. Used
-    unchanged for every reference-Shapley retraining in Step 7."""
+    unchanged for every reference-Shapley retraining in Step 7.
+
+    With cfg.dropout > 0, each institution independently fails to send its
+    masked update with that probability; the double-masking protocol recovers
+    the survivors' sum. If fewer than t survive, the round aborts and the
+    global model is left unchanged."""
     msgs = []
     dp = cfg.update_clip > 0 or cfg.update_noise > 0
     for k in sa.ids:
+        if cfg.dropout > 0 and np.random.default_rng([cfg.seed, t, k, 4242]).random() < cfg.dropout:
+            msgs.append(None)
+            continue
         s = train_sets[k]
         n = len(s["y"])
         if n:
@@ -137,7 +150,10 @@ def fedavg_round(w, t, train_sets, backend, cfg, sa):
                                 f"update/{t}"))
             continue
         msgs.append(sa.mask(k, np.concatenate([n * dk.astype(np.float64), [n]]), f"update/{t}"))
-    agg = sa.aggregate(msgs, f"update/{t}")
+    try:
+        agg = sa.aggregate(msgs, f"update/{t}")
+    except Aborted:
+        return np.zeros_like(w)
     return (agg[:-1] / agg[-1]).astype(np.float32) if agg[-1] > 0 else np.zeros_like(w)
 
 
@@ -153,6 +169,11 @@ def dp_update(dk, cfg, t, k, n_clients):
         rng = np.random.default_rng([cfg.seed, t, k, 777])
         d = d + local_noise(rng, d.shape, cfg.update_clip, cfg.update_noise, n_clients)
     return d
+
+
+def make_aggregator(cfg, ids):
+    return SecureAggregator(ids, seed=cfg.seed + 1, threshold=cfg.secagg_threshold or None,
+                            double_mask=cfg.double_mask)
 
 
 def oracle_eval(backend, w, split_data):
@@ -177,7 +198,7 @@ def run_protocol(cfg, clients, backend, log=print, institution_cls=None):
     step6_attacks.py to plant a dishonest institution. Default: all honest."""
     ids = sorted(clients)
     K, levels, main = len(ids), cfg.levels(), cfg.noise
-    sa = SecureAggregator(ids, seed=cfg.seed + 1)
+    sa = make_aggregator(cfg, ids)
     acct = {z: Accountant() for z in levels}
     inst = {k: (institution_cls or {}).get(k, Institution)(k, clients[k], backend, cfg, sa, K) for k in ids}
 
@@ -279,6 +300,7 @@ def run_protocol(cfg, clients, backend, log=print, institution_cls=None):
            "pos_weight": pos_weight, "main_noise": main, "levels": per_level,
            "oracle_test": oracle_eval(backend, w, pooled(clients, "test")),
            "rounds": rounds_log, "server_messages": len(sa.log),
+           "secagg": {"threshold": sa.t, "double_mask": sa.double, **sa.stats},
            "train_seconds": time.time() - t0}
     return res, w, w0
 

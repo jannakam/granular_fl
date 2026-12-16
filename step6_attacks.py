@@ -17,6 +17,11 @@ Five bad actors (details in cohort_fl/attacks.py and docs/simulation_model.md):
                                           patient's ECG used in training? (per cohort)
   A7  mitigation: DP on the updates     -> clip + institution-level noise on every update;
                                           re-runs A3 and A6 and reports the AUROC cost
+  A8  honest dropouts                   -> double masking's purpose: exact sums with missing
+                                          institutions, aborted rounds, cryptographic overhead
+
+Secure aggregation is double masking (cohort_fl/secagg.py, Bonawitz et al. 2017) with
+threshold t = floor(2K/3) + 1 unless --threshold is given.
 
     python step6_attacks.py --backend torch --design demo_severe --clip 1.2 --only A6 A7
 
@@ -59,11 +64,15 @@ def main():
     ap.add_argument("--poison", default="OM", choices=COHORTS, help="cohort whose labels it flips in A5")
     ap.add_argument("--poison-frac", type=float, default=0.5)
     ap.add_argument("--skip-training", action="store_true", help="only A1-A3 (no full federated runs)")
-    ap.add_argument("--only", nargs="+", default=None, choices=["A1", "A2", "A3", "A4", "A5", "A6", "A7"],
+    ap.add_argument("--only", nargs="+", default=None, choices=["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"],
                     help="run only these attacks (default: all)")
     ap.add_argument("--update-noise", nargs="+", type=float, default=[0.0, 0.5, 1.0, 2.0],
                     help="A7: noise multipliers on the updates (0 = clipping only)")
     ap.add_argument("--update-clip", type=float, default=None, help="A7: update norm bound (default: median first-round norm)")
+    ap.add_argument("--threshold", type=int, default=0, help="Shamir threshold t (0 = floor(2K/3) + 1)")
+    ap.add_argument("--dropout-rates", nargs="+", type=float, default=[0.0, 0.1, 0.2, 0.3], help="A8 dropout rates")
+    ap.add_argument("--dropout-thresholds", nargs="+", type=int, default=[4, 5], help="A8 thresholds t")
+    ap.add_argument("--out-suffix", default="", help="appended to the output folder name (keeps earlier results)")
     ap.add_argument("--data", default="data")
     ap.add_argument("--results", default="results")
     ap.add_argument("--device", default=None)
@@ -74,15 +83,15 @@ def main():
     d = backend.defaults
     cfg = Config(design=a.design, backend=a.backend, seed=a.seed, rounds=a.rounds, local_epochs=d["local_epochs"],
                  lr=d["lr"], batch_size=d["batch_size"], noise=a.noise, noise_sweep=[0.0],
-                 clip=a.clip or d["clip"], monitor_every=0)
+                 clip=a.clip or d["clip"], monitor_every=0, secagg_threshold=a.threshold)
     clients = load_clients(a, backend)
     set_class_weight(backend, clients)
     ids = sorted(clients)
     w0 = init_model(backend, clients, a.seed)
     t0 = time.time()
-    out = {"design": a.design, "backend": a.backend, "synthetic": a.synthetic, "seed": a.seed, "config": vars(a)}
+    out = {"threshold_t": a.threshold or A.t_default(len(ids)), "n_institutions": len(ids), "design": a.design, "backend": a.backend, "synthetic": a.synthetic, "seed": a.seed, "config": vars(a)}
 
-    want = lambda x: (a.only is None and not (a.skip_training and x in ("A4", "A5", "A6", "A7"))) or (a.only and x in a.only)
+    want = lambda x: (a.only is None and not (a.skip_training and x in ("A4", "A5", "A6", "A7", "A8"))) or (a.only and x in a.only)
     # A1
     if want("A1"):
         n_rel = a.rounds + 3
@@ -154,10 +163,13 @@ def main():
                                float(np.mean([r["tvd_cohort_attack"] for r in a3_plain])),
                                "unprotected_A3_mean_mi_rate_error":
                                float(np.mean([abs(r["inferred_mi_rate"] - r["true_mi_rate"]) for r in a3_plain]))}
+    if want("A8"):
+        out["A8_dropouts"] = A.dropout_robustness(cfg, clients, backend, a.seed, a.dropout_rates, a.dropout_thresholds)
+        print("A8 done")
     out["seconds"] = time.time() - t0
 
     od = os.path.join(a.results, "attacks", a.design, f"{a.backend}{'-synthetic' if a.synthetic else ''}_seed{a.seed}"
-                      + ("_" + "".join(a.only) if a.only else ""))
+                      + ("_" + "".join(a.only) if a.only else "") + a.out_suffix)
     os.makedirs(od, exist_ok=True)
     json.dump(out, open(os.path.join(od, "attacks.json"), "w"), indent=1, default=float)
     md = report(out, a)
@@ -168,28 +180,38 @@ def main():
 
 def report(o, a):
     L = [f"# Step 6 — attacks ({o['design']}, {o['backend']}{', synthetic data' if o['synthetic'] else ''}, seed {o['seed']})", "",
-         "Secure aggregation on main is honest-but-curious pairwise masking. These tests give the server, or one "
+         f"Secure aggregation: double masking (Bonawitz et al. 2017) with dropout recovery and a consistency check, "
+         f"threshold t = {o.get('threshold_t', '?')} of {o.get('n_institutions', '?')}. These tests give the server, or one "
          "institution, bad intentions.", ""]
     if "A1_collusion" in o:
         L += [f"## A1 Server colluding with institutions (victim: institution {a.victim})", "",
          "The FedAvg updates carry no DP noise, so whatever the colluders strip away is exposed exactly. "
          "The contribution measurements keep only the honest institutions' share of the noise.", "",
-         "| Colluders | Honest left | Cosine(learned, victim update) | Victim exposed | Noise multiplier left | ε (measurements) |",
-         "|---|---|---|---|---|---|"]
+         "Isolation: the server also pretends honest institutions dropped, so the protocol returns a sum over "
+         "only t survivors (double masking, default t).", "",
+         "| Colluders | Honest left | Cosine(learned, victim update) | Victim exposed | Isolation: honest updates in sum | Isolation cosine | Isolation exposes victim | Noise multiplier left | ε (measurements) |",
+         "|---|---|---|---|---|---|---|---|---|"]
         for r in o["A1_collusion"]:
             L.append(f"| {r['colluders']} | {r['honest_left']} | {r['cosine_with_victim_update']:.2f} | "
-                 f"{'**yes**' if r['victim_exposed'] else 'no'} | {r['measurement_noise_multiplier']:.2f} | "
-                 f"{r['epsilon_measurements']:.1f} |")
+                 f"{'**yes**' if r['victim_exposed'] else 'no'} | {r['isolation_honest_in_sum']} | "
+                 f"{r['isolation_cosine_with_victim_update']:.2f} | {'**yes**' if r['isolation_victim_exposed'] else 'no'} | "
+                 f"{r['measurement_noise_multiplier']:.2f} | {r['epsilon_measurements']:.1f} |")
     if "A2_dropout_lie" in o:
         a2 = o["A2_dropout_lie"]
-        L += ["", f"## A2 Server lies that institution {a.victim} dropped out", "",
-              f"Honest dropout recovery reproduces the true sum: {a2['honest_dropout_recovery_correct']}.", "",
-              "| Masking | Threshold t | Colluders | Split view | Got pair seeds | Got self mask | Victim update read |",
-              "|---|---|---|---|---|---|---|"]
-        for r in a2["rows"]:
-            L.append(f"| {r['masking']} | {r['threshold_t']} | {r['colluders']} | {'yes' if r['split_view'] else 'no'} | "
-                     f"{'yes' if r['pair_seeds'] else 'no'} | {'yes' if r['self_mask'] else 'no'} | "
-                     f"{'**yes**' if r['victim_update_recovered'] else 'no'} |")
+        L += ["", f"## A2 Server abuses dropout recovery (victim: institution {a.victim})", "",
+              f"Honest dropout recovery reproduces the survivors' exact sum at every threshold: "
+              f"{a2['honest_dropout_recovery_correct']}. Cell = what the server reads: **read** = the victim's update "
+              "alone; a number = the smallest sum of honest updates it can force (isolation); · = nothing.", ""]
+        rows = a2["rows"]
+        cols = sorted({r["colluders"] for r in rows})
+        for strat in ("dropout_lie", "split_view", "isolation"):
+            L += [f"### {strat.replace('_', ' ')}", "",
+                  "| Masking | t | " + " | ".join(f"c = {c}" for c in cols) + " |", "|---|---|" + "---|" * len(cols)]
+            for (m, t) in dict.fromkeys((r["masking"], r["threshold_t"]) for r in rows):
+                cell = {r["colluders"]: r for r in rows if r["masking"] == m and r["threshold_t"] == t and r["strategy"] == strat}
+                f = lambda r: "**read**" if r["victim_update_recovered"] else (str(r["honest_in_sum"]) if r["honest_in_sum"] else "·")
+                L.append(f"| {m} | {t} | " + " | ".join(f(cell[c]) for c in cols) + " |")
+            L.append("")
     if "A3_demographic_inference" in o:
         L += ["", "## A3 What one leaked update reveals about an institution", "",
               "The server matches the update against shadow updates it computes on public data (here the pooled "
@@ -245,6 +267,16 @@ def report(o, a):
                      f"{r['cohort_test_auroc']['YF']:.3f} | {r['A3_mean_tvd_cohort_attack']:.2f} / {r['A3_mean_tvd_cohort_guess']:.2f} | "
                      f"{pct(r['A3_mean_mi_rate_error'])} | {r['A6']['overall']['attack_auroc']:.3f} | "
                      f"{r['A6']['cohorts']['YF']['attack_auroc']:.3f} | {r['seconds'] / 60:.1f} |")
+    if "A8_dropouts" in o:
+        L += ["", "## A8 Honest dropouts under double masking", "",
+              "Each institution misses each FedAvg round with probability p, after sharing its keys. A round with "
+              "fewer than t survivors aborts and the global model is left unchanged.", "",
+              "| t | p | Test AUROC | YF AUROC | Rounds aborted | Mean survivors | Secure-aggregation s/round | Wall s/round | kB sent per institution per round |",
+              "|---|---|---|---|---|---|---|---|---|"]
+        for r in o["A8_dropouts"]:
+            L.append(f"| {r['threshold_t']} | {r['dropout']:g} | {r['test_auroc']:.3f} | {r['cohort_test_auroc']['YF']:.3f} | "
+                     f"{r['rounds_aborted']}/{r['rounds']} | {r['mean_survivors']:.2f} | {r['secagg_seconds_per_round']:.2f} | "
+                     f"{r['wall_seconds_per_round']:.2f} | {r['bytes_per_institution_per_round'] / 1000:.0f} |")
     L += ["", f"Run time {o['seconds'] / 60:.1f} min."]
     return "\n".join(L) + "\n"
 

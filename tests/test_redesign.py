@@ -5,7 +5,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from cohort_fl import contribution as C
 from cohort_fl.scenarios import COHORT_MI_LEVELS, cohort_mi_skew, shuffle_cohorts, train_table
-from cohort_fl.secagg_dropout import DropoutSecAgg
+from cohort_fl.secagg_dropout import attack, honest_dropout_ok
 from cohort_fl.synthetic import load_synthetic
 
 
@@ -29,22 +29,44 @@ def test_shuffle_keeps_sizes():
     assert np.allclose(train_table(cl).sum(1), train_table(sh).sum(1))
 
 
+def test_x25519_rfc7748_vector():
+    from cohort_fl.secagg import x25519
+    k = bytes.fromhex("a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4")
+    u = bytes.fromhex("e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c")
+    assert x25519(k, u).hex() == "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552"
+
+
+def test_double_masking_sum_and_dropouts():
+    from cohort_fl.secagg import Aborted, SecureAggregator, decode
+    ids = [1, 2, 3, 4, 5, 6]
+    vec = {u: np.random.default_rng(u).normal(0, 50, 200) for u in ids}
+    sa = SecureAggregator(ids, seed=3)                            # t = 5
+    assert sa.t == 5
+    m = [sa.mask(u, vec[u], "a") for u in ids]
+    assert np.allclose(sa.aggregate(m, "a"), sum(vec.values()), atol=1e-5)
+    assert abs(np.corrcoef(decode(m[0]), vec[1])[0, 1]) < 0.2      # one message looks random
+    m = [sa.mask(u, vec[u], "b") if u != 4 else None for u in ids]  # one dropout: recovered
+    assert np.allclose(sa.aggregate(m, "b"), sum(vec[u] for u in ids if u != 4), atol=1e-5)
+    m = [sa.mask(u, vec[u], "c") if u not in (2, 4) else None for u in ids]
+    try:
+        sa.aggregate(m, "c")
+        assert False, "two dropouts with t = 5 must abort"
+    except Aborted:
+        pass
+
+
 def test_secagg_dropout_attacks():
     ids = [1, 2, 3, 4, 5, 6]
     vec = {u: np.random.default_rng(u).normal(size=10) for u in ids}
-    for double, expect in ((False, True), (True, False)):
-        sa = DropoutSecAgg(ids, double_mask=double, threshold=4)
-        masked = {u: sa.mask(u, vec[u], "t") for u in ids}
-        x, _ = sa.dropout_lie(masked, 2, "t")
-        assert (x is not None and np.allclose(x, vec[2], atol=1e-6)) == expect
-    sa = DropoutSecAgg(ids, double_mask=True, threshold=2)       # h + 2c >= 2t -> split view wins
-    masked = {u: sa.mask(u, vec[u], "t") for u in ids}
-    x, _ = sa.dropout_lie(masked, 2, "t", split_view=True)
-    assert x is not None and np.allclose(x, vec[2], atol=1e-6)
-    sa = DropoutSecAgg(ids, double_mask=True)
-    masked = {u: sa.mask(u, vec[u], "h") for u in ids}
-    tot = sa.aggregate({u: m for u, m in masked.items() if u != 6}, "h", dropped=[6])
-    assert np.allclose(tot, sum(vec[u] for u in ids[:-1]), atol=1e-5)
+    for double, expect in ((False, True), (True, False)):           # the dropout lie
+        r = attack(ids, 2, vec, "dropout_lie", 4, (), double, True)
+        assert r["read"] == expect
+    assert attack(ids, 2, vec, "split_view", 2, (), True, True)["read"]        # low t: split view wins
+    assert not attack(ids, 2, vec, "split_view", 4, (), True, True)["read"]
+    r = attack(ids, 2, vec, "isolation", 5, (), True, True)                    # sums of >= t - c honest
+    assert r["honest_in_sum"] == 5 and not r["read"]
+    assert attack(ids, 2, vec, "isolation", 5, [1, 3, 4, 5], True, True)["read"]
+    assert honest_dropout_ok(ids, vec, 4, [5, 6])
 
 
 if __name__ == "__main__":
