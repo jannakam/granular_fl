@@ -9,8 +9,11 @@
 \usepackage{cite}
 \usepackage{url}
 \usepackage[hidelinks]{hyperref}
-\graphicspath{{figures/}}
-\input{figures/results.tex}
+% Paths work from paper/ (local latexmk) and from the repo root (Overleaf's
+% GitHub import compiles there, with paper/main.tex as the main document).
+\IfFileExists{paper/refs.bib}{\def\paperdir{paper/}}{\def\paperdir{}}
+\graphicspath{{\paperdir figures/}}
+\input{\paperdir figures/results.tex}
 
 \definecolor{cYM}{HTML}{257DE0}
 \definecolor{cOM}{HTML}{F47230}
@@ -157,7 +160,7 @@ We compare the Shapley value with the data share, leave-one-out, single-order cr
 \section{The Secure Federated System}
 \label{sec:protocol}
 
-\input{figures/system.tex}
+\input{\paperdir figures/system.tex}
 
 Fig.~\ref{fig:system} gives an overview. Every value a hospital sends, whether a model update or a measurement, goes through secure aggregation.
 
@@ -322,7 +325,7 @@ Dropout recovery is the reason double masking exists, and the threshold trades s
 \label{tab:a3}
 \footnotesize
 \setlength{\tabcolsep}{2.5pt}
-\input{figures/tab_a3.tex}
+\input{\paperdir figures/tab_a3.tex}
 \end{table}
 If one update does leak, what can the server learn? The hospital's patient count is sent openly with it. To guess the hospital's patient mix, the server compares the update with updates it computes itself on public data from each group. Table~\ref{tab:a3} shows the results. On average the guessed mix is off by \AthreeTvdAtt{} (total variation distance, TVD), against \AthreeTvdGuess{} for simply guessing the average mix, and the guessed MI rate is off by \AthreeMiErr{} against \AthreeMiErrGuess{} for guessing the average rate. In our setting, a single early update does not reveal a hospital's patient mix better than a reasonable guess. The real risk of a leaked update is the update itself, from which other attacks can reconstruct patient data~\cite{zhu2019dlg,melis2019leakage}.
 
@@ -355,7 +358,7 @@ In A5, hospital~4 deliberately mislabels half of its older men. Overall test AUR
 \label{tab:a7}
 \footnotesize
 \setlength{\tabcolsep}{3pt}
-\input{figures/tab_a7.tex}
+\input{\paperdir figures/tab_a7.tex}
 \end{table}
 Since no form of secure aggregation stops isolation when enough hospitals are dishonest, the updates themselves need protection. We limit the size of each hospital's update, give every hospital equal weight so its patient count no longer needs to be sent, and add random noise, which gives each hospital a differential privacy guarantee~\cite{mcmahan2018dpfedavg}. Table~\ref{tab:a7} shows the trade-off. With noise multiplier $z=1$ ($\varepsilon=41$ over 30 rounds), test AUROC is \AsevenOneAuc{} compared with \AsevenZeroAuc{} without noise, and younger women's AUROC is \AsevenOneYF; at $z=2$ it is \AsevenTwoAuc. Even these weak privacy levels cost accuracy, and younger women's accuracy falls faster than the average. With only six hospitals, strong privacy is expensive, and the smallest group pays first.
 
@@ -376,6 +379,6 @@ We measured how much each demographic group of patients contributes to a federat
 \paragraph*{Beyond heart attacks} Nothing in the method is specific to MI. Any federated medical model faces the same question of whose data it learns from, and the same mix of label skew and demographic skew. Examples include cancer screening from mammograms or skin images, where disease rates and image appearance vary with age, sex and skin tone; sepsis or readmission prediction from health records across hospitals that serve different communities; and rare diseases, where a few specialist centres hold most cases. Groups can also be defined by ethnicity, income, insurance status, region or type of hospital rather than age and sex. In each case, group-level Shapley values can show regulators and hospital networks whether a model has really learned from the patients it will be used on, and where new data collection would help most. As in this study, the number of groups should stay small enough for an exact calculation, and the results should be reported alongside per-group accuracy and with the privacy protections and attacks studied here in mind.
 
 \bibliographystyle{IEEEtran}
-\bibliography{refs}
+\bibliography{\paperdir refs}
 
 \end{document}

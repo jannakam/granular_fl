@@ -10,3 +10,11 @@ It reads the CNN contribution / order / hospital tables copied into `paper/data/
 attack run, and writes `figures/*.pdf` plus `figures/results.tex`, `tab_a3.tex`, `tab_a7.tex`
 (the macros the text uses). Re-running it with another attacks.json updates the text's numbers;
 re-read Sections VII–IX afterwards, since the wording describes the numbers.
+
+## Overleaf
+
+`main.tex` compiles with pdfLaTeX (Overleaf's default), with no shell-escape. All generated files
+(`figures/*.pdf`, `figures/results.tex`, `tab_a3.tex`, `tab_a7.tex`) are committed, so Overleaf
+never needs Python. Paths resolve both from `paper/` and from the repository root, so an Overleaf
+project imported from the whole repository compiles once `paper/main.tex` is set as the main
+document (Menu > Main document).
