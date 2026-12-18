@@ -63,6 +63,8 @@ def main():
     ap.add_argument("--poisoner", type=int, default=1, help="institution that flips labels in A5")
     ap.add_argument("--poison", default="OM", choices=COHORTS, help="cohort whose labels it flips in A5")
     ap.add_argument("--poison-frac", type=float, default=0.5)
+    ap.add_argument("--a5-shapley-seeds", nargs="+", type=int, default=None,
+                    help="A5: also measure cohort Shapley contributions (16 retrained coalitions per seed), honest vs poisoned")
     ap.add_argument("--skip-training", action="store_true", help="only A1-A3 (no full federated runs)")
     ap.add_argument("--only", nargs="+", default=None, choices=["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8"],
                     help="run only these attacks (default: all)")
@@ -135,6 +137,15 @@ def main():
             "honest_test_auroc": {c: honest["oracle_test"]["cohorts"][c]["auroc"] for c in COHORTS},
             "poisoned_test_auroc": {c: r["oracle_test"]["cohorts"][c]["auroc"] for c in COHORTS},
             "honest_overall_auroc": honest["oracle_test"]["auroc"], "poisoned_overall_auroc": r["oracle_test"]["auroc"]}
+        if a.a5_shapley_seeds:
+            from cohort_fl.contribution import coalition_table, shapley_summary
+            sh = {}
+            for name, cl in (("honest", clients), ("poisoned", pc)):
+                s = shapley_summary(coalition_table(cfg, cl, backend, a.a5_shapley_seeds, log=quiet), "loss")
+                sh[name] = {"phi": s["phi"].tolist(), "share": s["share"].tolist(),
+                            "share_ci": [x.tolist() for x in s["share_ci"]]}
+                print(f"A5 Shapley {name} done")
+            out["A5_poisoning"]["shapley"] = {"seeds": a.a5_shapley_seeds, **sh}
         print("A5 done")
     if want("A6"):
         out["A6_membership_inference"] = A.membership_inference(backend, w_honest, clients)
@@ -243,6 +254,13 @@ def report(o, a):
         L += ["", f"Overall test AUROC {p['honest_overall_auroc']:.3f} → {p['poisoned_overall_auroc']:.3f}. "
               "Contribution is reported per cohort, so the damage done by one institution shows up as a drop in "
               f"{a.poison}'s contribution: the demographic group is blamed for the institution's behaviour."]
+        if "shapley" in p:
+            q = p["shapley"]
+            L += ["", f"Cohort Shapley contribution (validation loss, seeds {q['seeds']}):", "",
+                  "| Cohort | Shapley share honest | 95% CI | poisoned | 95% CI |", "|---|---|---|---|---|"]
+            for z, c in enumerate(COHORTS):
+                L.append(f"| {c} | {pct(q['honest']['share'][z])} | [{pct(q['honest']['share_ci'][0][z])}, {pct(q['honest']['share_ci'][1][z])}] | "
+                         f"{pct(q['poisoned']['share'][z])} | [{pct(q['poisoned']['share_ci'][0][z])}, {pct(q['poisoned']['share_ci'][1][z])}] |")
     if "A6_membership_inference" in o:
         m = o["A6_membership_inference"]
         L += ["", "## A6 Membership inference on the released global model", "",
