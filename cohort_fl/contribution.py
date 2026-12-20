@@ -276,3 +276,85 @@ def sequential_marginals(cfg, clients, backend, order, seed, rounds_per_stage):
         m[c] = prev - cur
         prev = cur
     return m
+
+
+# ------------------------------------------------------------------ one-run approximations (no retraining)
+def group_reconstruction(cfg, clients, backend, seed, log=print):
+    """Approximate the group Shapley values from ONE federated training run,
+    without retraining a model per coalition (group-level versions of the
+    'one-round' (OR) and 'multi-round' (MR) reconstructions of Song et al. 2019).
+
+    The main model is trained exactly as usual. In addition, in every round r
+    each hospital k trains the current global model w_r once on each group g
+    of its own records, and sends n_kg * D_kg together with n_kg under secure
+    aggregation, so the server only learns the per-group totals summed over
+    hospitals:  U_g = sum_k n_kg D_kg,  N_g = sum_k n_kg.  For a coalition S,
+    D_S = sum_{g in S} U_g / sum_{g in S} N_g is what FedAvg would have done in
+    round r had only the groups in S taken part.
+
+    OR: per round, v_r(S) = L_V(w_r) - L_V(w_r + D_S); Shapley per round, summed over rounds.
+    MR: one shadow model per coalition, w^S_{r+1} = w^S_r + D_S (updates computed at
+        the global model); v(S) = L_V(w_0) - L_V(w^S_R), then exact Shapley.
+    Cost: about one extra training run (each record is trained on once more per round)
+    plus 16 validation passes per round, instead of 15 extra runs per seed."""
+    c = replace(cfg, seed=seed)
+    ids = sorted(clients)
+    sa = make_aggregator(c, ids)
+    sa_g = make_aggregator(c, ids)
+    val = pooled(clients, "val")
+    ts = {k: clients[k]["train"] for k in ids}
+    w = init_model(backend, clients, seed)
+    L0 = evaluate(backend, w, val)["loss"]
+    shadow = {S: w.copy() for S in COALITIONS if S}
+    phi_or = np.zeros(N_COHORTS)
+    dim = w.size
+    for t in range(cfg.rounds):
+        msgs = []
+        for k in ids:
+            vec = np.zeros(N_COHORTS * dim + N_COHORTS)
+            for g in range(N_COHORTS):
+                s = restrict(ts[k], (g,))
+                n = len(s["y"])
+                if not n:
+                    continue
+                rng = np.random.default_rng([seed, t, k, 31, g])
+                d = backend.train_local(w, s["X"], s["y"], cfg.local_epochs, cfg.lr, cfg.batch_size, rng) - w
+                vec[g * dim:(g + 1) * dim] = n * d.astype(np.float64)
+                vec[N_COHORTS * dim + g] = n
+            msgs.append(sa_g.mask(k, vec, f"groups/{t}"))
+        agg = sa_g.aggregate(msgs, f"groups/{t}")
+        U = agg[:N_COHORTS * dim].reshape(N_COHORTS, dim)
+        N = agg[N_COHORTS * dim:]
+        Lw = evaluate(backend, w, val)["loss"]
+        v_r = {(): 0.0}
+        for S in shadow:
+            if N[list(S)].sum() <= 0:
+                v_r[S] = 0.0
+                continue
+            D = (U[list(S)].sum(0) / N[list(S)].sum()).astype(np.float32)
+            v_r[S] = Lw - evaluate(backend, w + D, val)["loss"]
+            shadow[S] = shadow[S] + D
+        phi_or += shapley(v_r)
+        w = w + fedavg_round(w, t, ts, backend, c, sa)
+    v_mr = {(): 0.0}
+    v_mr.update({S: L0 - evaluate(backend, shadow[S], val)["loss"] for S in shadow})
+    log(f"  group reconstruction done for seed {seed}")
+    return {"or": phi_or, "mr": shapley(v_mr), "v_mr": v_mr}
+
+
+def permutation_sampling(v, n_perm, rng, truncate=0.0):
+    """Monte Carlo Shapley from a table of coalition values: average marginal gains over
+    n_perm random orders. Counts the distinct non-empty coalitions it had to train.
+    truncate > 0: stop an order once the remaining gain is below truncate * v(all) (TMC)."""
+    phi, used = np.zeros(N_COHORTS), set()
+    for _ in range(n_perm):
+        order = rng.permutation(N_COHORTS)
+        S, prev = (), v[()]
+        for c in order:
+            if truncate > 0 and abs(v[ALL] - prev) < truncate * abs(v[ALL]):
+                break
+            S = tuple(sorted(S + (int(c),)))
+            used.add(S)
+            phi[c] += v[S] - prev
+            prev = v[S]
+    return phi / n_perm, len(used)
