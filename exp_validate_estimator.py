@@ -68,6 +68,8 @@ def main():
     ap.add_argument("--no-grad", action="store_true", help="skip the in-training gradient estimates (P4)")
     ap.add_argument("--skip", nargs="*", default=[], choices=["P1", "P2", "P3"])
     ap.add_argument("--tag", default="", help="suffix for the output folder")
+    ap.add_argument("--baseline-from", default=None,
+                    help="validation_suite.json of an earlier run with the same design and seeds: reuse its baseline")
     ap.add_argument("--data", default="data")
     ap.add_argument("--results", default="results")
     ap.add_argument("--device", default=None)
@@ -85,7 +87,11 @@ def main():
     tgt = COHORTS.index(a.target)
     t0 = time.time()
     log = print
-    base = shares(cfg, base_clients, backend, a.seeds, log, keep=tables)
+    if a.baseline_from:
+        C.set_class_weight(backend, base_clients)
+        base = {k: np.asarray(v) for k, v in json.load(open(a.baseline_from))["baseline"].items()}
+    else:
+        base = shares(cfg, base_clients, backend, a.seeds, log, keep=tables)
     log(f"baseline Shapley share {dict(zip(COHORTS, np.round(100 * base['share'], 1)))}")
 
     # P1 label noise
